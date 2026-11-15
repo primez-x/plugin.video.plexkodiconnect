@@ -60,6 +60,9 @@ def _install_artwork_import_stubs():
     variables.PLEX_TYPE_PLAYLIST = 'playlist'
     variables.PLEX_TYPE_SONG = 'track'
     variables.PLEX_TYPE_VIDEO = 'video'
+    variables.KODI_TO_PLEX_ARTWORK = {
+        'poster': 'thumb', 'banner': 'banner', 'fanart': 'art',
+    }
     sys.modules['resources.lib.variables'] = variables
 
     plex_api = types.ModuleType('resources.lib.plex_api')
@@ -117,6 +120,34 @@ class PlexArtworkUrlGenerationTests(unittest.TestCase):
         self.assertEqual(query['width'], ['1000'])
         self.assertEqual(query['height'], ['1500'])
         self.assertNotEqual((query['width'], query['height']), (['1920'], ['1920']))
+
+    def test_playlist_cover_replaces_collage_for_audio_and_video(self):
+        for playlist_type in ('audio', 'video'):
+            with self.subTest(playlist_type=playlist_type):
+                api = self.artwork_module.Artwork()
+                api.plex_type = 'playlist'
+                api.xml = FakeXml({
+                    'playlistType': playlist_type,
+                    'thumb': '/library/metadata/4488/thumb/1779675951',
+                    'composite': '/playlists/4488/composite/1779675951',
+                })
+                api.attach_plex_token_to_url = lambda url: url + '&X-Plex-Token=token'
+
+                artwork = api.artwork()
+
+                self.assertEqual(self._query(artwork['thumb'])['url'],
+                                 ['/library/metadata/4488/thumb/1779675951'])
+
+    def test_playlist_without_selected_cover_uses_collage(self):
+        api = self.artwork_module.Artwork()
+        api.plex_type = 'playlist'
+        api.xml = FakeXml({'composite': '/playlists/4488/composite/1779675951'})
+        api.attach_plex_token_to_url = lambda url: url + '&X-Plex-Token=token'
+
+        artwork = api.artwork()
+
+        self.assertEqual(self._query(artwork['thumb'])['url'],
+                         ['/playlists/4488/composite/1779675951?width=1000&height=1000'])
 
 
 if __name__ == '__main__':
