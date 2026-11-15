@@ -155,7 +155,7 @@ class Artwork(object):
             if art:
                 artworks['thumb'] = art
         if self.plex_type == v.PLEX_TYPE_PLAYLIST:
-            art = artworks.get('poster') or self.one_artwork('composite')
+            art = self.one_artwork('composite')
             if art:
                 artworks['thumb'] = art
         return artworks
