@@ -4,7 +4,8 @@ from logging import getLogger
 from ast import literal_eval
 from copy import deepcopy
 from time import time
-from threading import Thread
+from collections import deque
+from threading import Condition, Thread
 
 from .downloadutils import DownloadUtils as DU
 from . import downloadutils
@@ -457,6 +458,32 @@ def _poke_pms(pms, queue):
              url, pms['uuid'], xml.get('machineIdentifier'))
 
 
+def playstate_metadata(plex_ids):
+    """
+    Returns the PMS metadata XML of the Plex items plex_ids [list of int] in
+    one request, without extras, reviews and markers: enough for their
+    playstates. Items the PMS does not know are missing. Returns None or 401
+    if something went wrong
+    """
+    url = '{server}/library/metadata/' + ','.join(str(x) for x in plex_ids)
+    xml = DU().downloadUrl(utils.extend_url(url, {
+        'checkFiles': 0,
+        'includeExtras': 0,
+        'includeReviews': 0,
+        'includeRelated': 0,
+        'includeMarkers': 0,
+        'skipRefresh': 1,
+    }))
+    if xml == 401:
+        return 401
+    try:
+        xml.attrib
+    except AttributeError:
+        LOG.error('Could not get the playstates of Plex items %s', plex_ids)
+        return None
+    return xml
+
+
 def GetPlexMetadata(key, reraise=False):
     """
     Returns raw API metadata for key as an etree XML.
@@ -599,7 +626,6 @@ class DownloadGen(object):
                  downloader):
         self._downloader = downloader
         self.successful = True
-        self.xml = None
         self.args = args
         self.args.update({
             'X-Plex-Container-Start': 0,
@@ -613,28 +639,38 @@ class DownloadGen(object):
         if updated_at:
             url = '%supdatedAt>=%s&' % (url, updated_at)
         self.url = url[:-1]
-        _blocking_download_chunk(self.url, self.args, 0, self.set_xml)
-        self.attrib = self.xml.attrib
+        # Downloaded children not yet yielded, in the order they arrived.
+        # Download threads append, the consumer pops from the left
+        self._children = deque()
+        self._condition = Condition()
+        # Number of chunk downloads still running
+        self._pending = 0
+        _blocking_download_chunk(self.url, self.args, 0, self._set_first_xml)
         self.current = 0
         self.total = int(self.attrib['totalSize'])
         self.cache_factor = 10
-        # Will keep track whether we still have results incoming
-        self.pending_counter = []
         end = min(self.cache_factor * CONTAINERSIZE,
                   self.total + CONTAINERSIZE - self.total % CONTAINERSIZE)
         for pos in range(CONTAINERSIZE, end, CONTAINERSIZE):
-            self.pending_counter.append(None)
-            self._downloader(self.url, self.args, pos, self.on_chunk_downloaded)
+            self._download(pos)
 
-    def set_xml(self, xml):
-        self.xml = xml
+    def _set_first_xml(self, xml):
+        self.attrib = xml.attrib
+        self._children.extend(xml)
+
+    def _download(self, start):
+        with self._condition:
+            self._pending += 1
+        self._downloader(self.url, self.args, start, self.on_chunk_downloaded)
 
     def on_chunk_downloaded(self, xml):
-        if xml is not None:
-            self.xml.extend(xml)
-        else:
-            self.successful = False
-        self.pending_counter.pop()
+        with self._condition:
+            if xml is not None:
+                self._children.extend(xml)
+            else:
+                self.successful = False
+            self._pending -= 1
+            self._condition.notify_all()
 
     def get(self, key, default=None):
         """
@@ -647,27 +683,29 @@ class DownloadGen(object):
 
     def __next__(self):
         while True:
-            try:
-                child = self.xml[0]
-                self.current += 1
-                self.xml.remove(child)
-                if (self.current % CONTAINERSIZE == 0 and
-                        self.current <= self.total - (self.cache_factor - 1) * CONTAINERSIZE):
-                    self.pending_counter.append(None)
-                    self._downloader(
-                        self.url,
-                        self.args,
-                        self.current + (self.cache_factor - 1) * CONTAINERSIZE,
-                        self.on_chunk_downloaded)
-                return child
-            except IndexError:
-                if not self.pending_counter and not len(self.xml):
+            with self._condition:
+                if self._children:
+                    child = self._children.popleft()
+                    self.current += 1
+                    download_next = (
+                        self.current % CONTAINERSIZE == 0 and
+                        self.current <= self.total - (self.cache_factor - 1) * CONTAINERSIZE)
+                elif not self._pending:
                     if not self.successful:
                         raise RuntimeError('Could not download everything')
-                    else:
-                        raise StopIteration()
-            LOG.debug('Waiting for download to finish')
-            if app.APP.monitor.waitForAbort(0.1):
+                    raise StopIteration()
+                else:
+                    LOG.debug('Waiting for download to finish')
+                    self._condition.wait(0.1)
+                    child = None
+            if child is not None:
+                if download_next:
+                    # Outside the lock: a blocking download calls
+                    # on_chunk_downloaded() right away
+                    self._download(
+                        self.current + (self.cache_factor - 1) * CONTAINERSIZE)
+                return child
+            if app.APP.monitor.abortRequested():
                 raise StopIteration('PKC needs to exit now')
 
     next = __next__

@@ -74,6 +74,30 @@ class WidgetContainerSizeTests(unittest.TestCase):
         self.assertNotIn('X-Plex-Container-Size', query)
 
 
+class WaitForAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.entrypoint = load_entrypoint()[0]
+        self.refreshes = []
+        self.entrypoint.utils.settings = lambda key: ''
+        self.entrypoint.utils.refresh_settings_batch = (
+            lambda: self.refreshes.append(True))
+
+    def authenticate_after(self, checks):
+        answers = iter(['false'] * checks + ['true'])
+        self.entrypoint.utils.window = lambda key: next(answers)
+
+    def test_settings_are_read_again_after_waiting_for_sign_in(self):
+        # The PKC service writes settings while signing in
+        self.authenticate_after(3)
+        self.entrypoint._wait_for_auth()
+        self.assertEqual(self.refreshes, [True])
+
+    def test_settings_are_not_read_again_without_waiting(self):
+        self.authenticate_after(0)
+        self.entrypoint._wait_for_auth()
+        self.assertEqual(self.refreshes, [])
+
+
 class MalformedListingTests(unittest.TestCase):
     def test_failed_items_are_omitted_from_library_and_discover_lists(self):
         from library_sync import isolate_modules
@@ -106,7 +130,7 @@ class MalformedListingTests(unittest.TestCase):
                 if route == 'library':
                     entrypoint.show_listing(xml)
                 else:
-                    entrypoint._provider_xmls = lambda *args: [xml]
+                    entrypoint._provider_xmls = lambda *args, **kwargs: [xml]
                     entrypoint.discover_hub('new-for-you')
                 self.assertEqual(created_titles, ['create-fails', 'valid'])
                 self.assertEqual(len(calls), 1)

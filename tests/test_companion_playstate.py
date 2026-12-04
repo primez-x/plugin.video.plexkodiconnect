@@ -215,7 +215,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self.playstate.js.get_players = lambda: (
             {1: {'playerid': 1}} if self.clock[0] == 1000 else {})
         self.mgr.gdm = SimpleNamespace(start=lambda: None)
-        self.mgr._should_poll_playlists = lambda idle: False
+        self.mgr._should_poll_playlists = lambda: False
         self.mgr.should_suspend = lambda: False
         self.mgr.should_cancel = lambda: self.clock[0] >= 1005
         self.mgr.sleep = lambda seconds: self.clock.__setitem__(
@@ -261,7 +261,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
 
         self.playstate.js.get_players = players
         self.mgr.gdm = SimpleNamespace(start=lambda: None)
-        self.mgr._should_poll_playlists = lambda idle: False
+        self.mgr._should_poll_playlists = lambda: False
         self.mgr.should_suspend = lambda: False
         self.mgr.should_cancel = lambda: self.clock[0] >= 1005
         self.mgr.sleep = lambda seconds: self.clock.__setitem__(

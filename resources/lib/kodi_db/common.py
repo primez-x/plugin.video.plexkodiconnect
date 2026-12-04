@@ -23,9 +23,22 @@ class KodiDBBase(object):
         self.kodiconn = kodiconn
         self.cursor = self.kodiconn.cursor() if self.kodiconn else None
         self.artconn = artconn
-        self.artcursor = self.artconn.cursor() if self.artconn else None
+        self._artcursor = self.artconn.cursor() if self.artconn else None
         self._has_video_version_table = None
         self._artwork_to_delete = set()
+
+    @property
+    def artcursor(self):
+        """
+        Cursor of the Kodi texture DB. Used with a connection of the caller
+        (see ItemBase), texture_db=True opens Textures.db on first use only:
+        most item contexts never touch it. The caller commits and closes
+        artconn
+        """
+        if self._artcursor is None and self._texture_db:
+            self.artconn = db.connect('texture')
+            self._artcursor = self.artconn.cursor()
+        return self._artcursor
 
     def __enter__(self):
         if self.lock:
@@ -37,7 +50,7 @@ class KodiDBBase(object):
             self.cursor = self.kodiconn.cursor()
             self.artconn = db.connect('texture') if self._texture_db \
                 else None
-            self.artcursor = self.artconn.cursor() if self._texture_db \
+            self._artcursor = self.artconn.cursor() if self._texture_db \
                 else None
         except BaseException:
             # __exit__ will not run - close connections and release the lock

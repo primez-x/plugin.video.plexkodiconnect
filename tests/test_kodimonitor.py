@@ -119,6 +119,11 @@ def load_kodimonitor():
     json_rpc.current_window = {'id': 10000, 'label': 'Home'}
     json_rpc.get_players = lambda: json_rpc.players
 
+    def get_item(playerid):
+        # Like Kodi without a playing item
+        raise KeyError('No item')
+    json_rpc.get_item = get_item
+
     class FakeJsonRPC(object):
         def __init__(self, method):
             self.method = method
@@ -202,6 +207,8 @@ def load_kodimonitor():
     skip_plex_markers.reset_calls = []
     skip_plex_markers.reset_runtime = lambda clear_properties=False: \
         skip_plex_markers.reset_calls.append(clear_properties)
+    skip_plex_markers.reset_schedule = lambda: \
+        skip_plex_markers.reset_calls.append('schedule')
 
     upnext = types.ModuleType('resources.lib.upnext')
 
@@ -554,6 +561,126 @@ class KodiMonitorTests(unittest.TestCase):
             monitor.onNotification('xbmc', method, '')
         self.assertEqual(invalidations, [True, True, True])
 
+    def playing_item_monitor(self, answers):
+        """KodiMonitor whose Player.GetItem answers come from answers"""
+        kodimonitor, _, json_rpc, _ = load_kodimonitor()
+        monitor = kodimonitor.KodiMonitor()
+        waits = []
+        monitor.waitForAbort = lambda timeout: waits.append(timeout) or False
+        queries = []
+
+        def get_item(playerid):
+            queries.append(playerid)
+            answer = answers[min(len(queries), len(answers)) - 1]
+            if answer is None:
+                raise KeyError('No item')
+            return answer
+        json_rpc.get_item = get_item
+        return monitor, waits, queries
+
+    def test_playing_item_is_read_without_waiting(self):
+        item = {'id': 7, 'type': 'movie', 'file': '/movies/a.mkv'}
+        monitor, waits, queries = self.playing_item_monitor([item])
+
+        self.assertEqual(monitor._json_item(1), (7, 'movie', '/movies/a.mkv'))
+        self.assertEqual(waits, [])
+        self.assertEqual(queries, [1])
+
+    def test_playing_item_is_asked_again_while_kodi_reports_none(self):
+        item = {'id': 7, 'type': 'movie', 'file': '/movies/a.mkv'}
+        monitor, waits, queries = self.playing_item_monitor(
+            [None, {}, item])
+
+        self.assertEqual(monitor._json_item(1), (7, 'movie', '/movies/a.mkv'))
+        self.assertEqual(len(queries), 3)
+        self.assertTrue(waits)
+        self.assertTrue(all(wait <= 0.1 for wait in waits))
+
+    def test_previous_playing_item_is_not_taken_for_the_new_one(self):
+        old = {'id': 7, 'type': 'movie', 'file': '/movies/a.mkv'}
+        new = {'id': 8, 'type': 'movie', 'file': '/movies/b.mkv'}
+        monitor, waits, queries = self.playing_item_monitor([old])
+        monitor._json_item(1)
+        # Next playback: Kodi still reports the old item twice
+        monitor._json_item_settled = False
+        answers = [old, old, new]
+        monitor_answers = iter(answers)
+        sys.modules['resources.lib.json_rpc'].get_item = \
+            lambda playerid: next(monitor_answers)
+
+        self.assertEqual(monitor._json_item(1), (8, 'movie', '/movies/b.mkv'))
+        # Bounded: Kodi never reporting the new item costs at most 1 second
+        monitor._json_item_settled = False
+        sys.modules['resources.lib.json_rpc'].get_item = lambda playerid: new
+        waits.clear()
+        self.assertEqual(monitor._json_item(1), (8, 'movie', '/movies/b.mkv'))
+        self.assertLessEqual(sum(waits), 1.0)
+
+    def test_playing_library_item_is_not_taken_for_the_next_one(self):
+        # Kodi names the library episode in the notification: PKC does not
+        # need to ask Kodi for the playing item. Kodi plays the add-on path,
+        # PKC's playqueue item holds the PMS file the add-on resolved
+        reported = {'id': 8951, 'type': 'episode',
+                    'file': 'plugin://plugin.video.plexkodiconnect/'
+                            '?plex_id=16391'}
+        monitor, waits, queries = self.playing_item_monitor([reported])
+        kodimonitor = sys.modules['resources.lib.kodimonitor']
+        kodimonitor.utils.cached_setting = lambda setting_id: 'false'
+        sys.modules['xbmc'].getCondVisibility = lambda condition: False
+        kodimonitor.v.KODI_VIDEO_PLAYER_ID = 99
+        kodimonitor.app.APP.player = SimpleNamespace(
+            isExternalPlayer=lambda: 0)
+        item = SimpleNamespace(
+            kodi_id=8951, kodi_type='episode', plex_id='16391',
+            plex_type='episode', playmethod=1, playcount=0, playerid=None,
+            file='http://pms:32400/library/parts/7/file.mkv')
+        kodimonitor.app.PLAYSTATE.active_players = set()
+        kodimonitor.app.PLAYSTATE.player_states = {1: {'playmethod': None}}
+        kodimonitor.app.PLAYQUEUES = {1: SimpleNamespace(
+            items=[item], kodi_playlist_playback=False, id=None)}
+        sys.modules['resources.lib.json_rpc'].get_player_props = \
+            lambda playerid: {'position': 0, 'playlistid': -1}
+
+        monitor.PlayBackStart({
+            'item': {'id': 8951, 'type': 'episode'},
+            'player': {'playerid': 1, 'speed': 1},
+        })
+        self.assertEqual(kodimonitor.app.PLAYSTATE.item, item)
+        # Never the PMS file PKC resolved
+        self.assertNotEqual(monitor._previous_json_item,
+                            (8951, 'episode', item.file))
+        # At the next playback start, Kodi still reports this episode first
+        new = {'id': 8952, 'type': 'episode', 'file': '/tv/e2.mkv'}
+        answers = iter([reported, new])
+        sys.modules['resources.lib.json_rpc'].get_item = \
+            lambda playerid: next(answers)
+        monitor._json_item_settled = False
+        monitor._expected_json_type = None
+        self.assertEqual(monitor._json_item(1), (8952, 'episode', '/tv/e2.mkv'))
+
+    def test_playing_item_of_another_type_is_not_taken_for_the_new_one(self):
+        channel = {'id': 3, 'type': 'channel', 'file': 'pvr://channels/3'}
+        movie = {'id': 8, 'type': 'movie', 'file': '/movies/b.mkv'}
+        monitor, waits, queries = self.playing_item_monitor([channel, movie])
+        monitor._expected_json_type = 'movie'
+
+        self.assertEqual(monitor._json_item(1), (8, 'movie', '/movies/b.mkv'))
+        self.assertEqual(len(queries), 2)
+
+    def test_wake_does_not_block_notifications(self):
+        kodimonitor, _, _, _ = load_kodimonitor()
+        monitor = kodimonitor.KodiMonitor()
+        monitor.waitForAbort = lambda timeout: self.fail('Blocking wait')
+        kodimonitor.app.CONN.online = True
+        kodimonitor.monotonic = lambda: 100.0
+
+        monitor.onNotification('xbmc', 'System.OnWake', '')
+        monitor.run_due_tasks()
+        self.assertTrue(kodimonitor.app.CONN.online)
+        kodimonitor.monotonic = lambda: 110.0
+        monitor.run_due_tasks()
+        self.assertFalse(kodimonitor.app.CONN.online)
+
     def test_settings_change_invalidates_cached_service_settings(self):
         kodimonitor, _, _, _ = load_kodimonitor()
 
@@ -570,9 +697,10 @@ class KodiMonitorTests(unittest.TestCase):
         monitor.onNotification('sender', 'Player.OnPause', '')
         monitor.onNotification('sender', 'Player.OnResume', '')
 
+        # Seek, pause and resume keep the skip marker settings
         self.assertEqual(
             kodimonitor.skip_plex_markers.reset_calls,
-            [False, False, False, False])
+            [False, 'schedule', 'schedule', 'schedule'])
 
     def test_playback_cleanup_schedules_stranded_window_recovery(self):
         kodimonitor, _, _, backgroundthread = load_kodimonitor()
@@ -676,6 +804,7 @@ class KodiMonitorTests(unittest.TestCase):
             lastplayed=lambda: '2026-08-04 19:19:41',
         )
         kodimonitor.utils.settings = lambda setting_id: 'false'
+        kodimonitor.utils.cached_setting = lambda setting_id: 'false'
         xbmc.getCondVisibility = lambda condition: False
         kodimonitor.v.KODI_VIDEO_PLAYER_ID = 99
         kodimonitor.app.APP.player = SimpleNamespace(
@@ -2059,17 +2188,37 @@ class KodiMonitorTests(unittest.TestCase):
         self.assertEqual(kodimonitor.gui_refresh.calls,
                          [(('16388', 'episode'),)])
 
+    def test_file_table_is_cleaned_only_after_add_on_path_playback(self):
+        for kodi_direct_path, cleaned in ((False, True), (True, False)):
+            with self.subTest(kodi_direct_path=kodi_direct_path):
+                kodimonitor, _, _, backgroundthread = load_kodimonitor()
+                install_playstate_databases(kodimonitor)
+                backgroundthread.BGThreader.tasks = []
+                kodimonitor._playback_progress = lambda *args: (
+                    0.0, 1434.96, 1, '2026-08-02 08:53:51')
+                status = dict(playback_status(),
+                              kodi_direct_path=kodi_direct_path)
+
+                kodimonitor._record_playstate(status, ended=True)
+
+                functions = [getattr(task, 'function', None)
+                             for task in backgroundthread.BGThreader.tasks]
+                self.assertEqual(
+                    kodimonitor._clean_file_table in functions, cleaned)
+
     def watched_sibling(self, file_ids, own=16388):
         """Episode 99 shares the Kodi files file_ids and was watched on Plex"""
         shared = sys.modules['resources.lib.playstate']
         shared.clear()
         shared.PlexDB.siblings = {file_id: [own, 99] for file_id in file_ids}
-        shared.PF.GetPlexMetadata = lambda plex_id: [plex_id]
+        shared.PF.playstate_metadata = lambda plex_ids: list(plex_ids)
         shared.API = lambda plex_id: SimpleNamespace(
+            plex_id=plex_id,
             resume_point=lambda: 0.0, runtime=lambda: 1434.0,
             viewcount=lambda: 2, lastplayed=lambda: '2026-08-01 08:00:00')
         self.assertTrue(shared.fetch_states([99]))
-        shared.PF.GetPlexMetadata = lambda plex_id: self.fail('PMS request')
+        shared.PF.playstate_metadata = lambda plex_ids: self.fail(
+            'PMS request')
 
     def test_playback_of_an_episode_keeps_the_playcount_of_its_sibling(self):
         kodimonitor, _, _, _ = load_kodimonitor()

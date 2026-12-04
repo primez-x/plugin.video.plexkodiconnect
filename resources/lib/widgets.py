@@ -699,20 +699,13 @@ def create_listitem(item, as_tuple=True, offscreen=True,
                 tags.setRating(float(infolabels["rating"]))
             if "playcount" in infolabels:
                 tags.setPlaycount(int(infolabels["playcount"]))
-            if "cast" in infolabels:
-                actors = []
-
-                for actor_name in infolabels["cast"]:
-                    actors.append(xbmc.Actor(actor_name))
-
-                tags.setCast(actors)
+            # Set the cast once; the roles win over the bare names
             if "castandrole" in infolabels:
-                actors = []
-
-                for actor in infolabels["castandrole"]:
-                    actors.append(xbmc.Actor(actor[0], actor[1]))
-
-                tags.setCast(actors)
+                tags.setCast([xbmc.Actor(actor[0], actor[1])
+                              for actor in infolabels["castandrole"]])
+            elif "cast" in infolabels:
+                tags.setCast([xbmc.Actor(actor_name)
+                              for actor_name in infolabels["cast"]])
             if "artist" in infolabels:
                 tags.setArtists(infolabels["artist"])
             if "genre" in infolabels:

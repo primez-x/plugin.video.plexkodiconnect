@@ -116,6 +116,30 @@ class DiscoverCacheTests(unittest.TestCase):
             properties["plex_token"] = "account-two"
             self.assertEqual(cache.read_xml(self.URL, "hub"), (cache.CACHE_MISS, None))
 
+    def test_json_answer_is_reused_only_while_fresh_for_the_same_account(self):
+        payload = {"Metadata": [{"ratingKey": "item", "type": "movie"}]}
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            account = cache.active_account_hash()
+            self.assertTrue(cache.put_json(self.DETAIL_URL, payload,
+                                           "starlight_detail", account))
+            # An XML answer of the same URL is a separate record
+            self.assertTrue(cache.put_xml(self.DETAIL_URL, [provider_xml()], "detail"))
+
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 110.0
+            self.assertEqual(cache.read_json(self.DETAIL_URL, "starlight_detail"), payload)
+            self.assertIsNone(cache.read_json(self.DETAIL_URL, "starlight_hub"))
+            cache.time = lambda: 101.0 + cache.JSON_CACHE_SECONDS["starlight_detail"]
+            self.assertIsNone(cache.read_json(self.DETAIL_URL, "starlight_detail"))
+            cache.time = lambda: 110.0
+            properties["plex_token"] = "account-two"
+            self.assertIsNone(cache.read_json(self.DETAIL_URL, "starlight_detail"))
+            # Never stored for an account that is not active anymore
+            self.assertFalse(cache.put_json(self.DETAIL_URL, payload,
+                                            "starlight_detail", account))
+
     def test_stale_record_renders_immediately_and_queues_one_refresh(self):
         with tempfile.TemporaryDirectory() as profile:
             cache, _ = load_cache(profile)

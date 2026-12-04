@@ -94,6 +94,23 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(utils.settings('a'), 'changed elsewhere')
         self.assertEqual(len(INSTANCES), 2)
 
+    def test_refreshed_settings_batch_sees_changes_made_elsewhere(self):
+        utils = self.utils
+        with utils.settings_batch():
+            self.assertEqual(utils.settings('a'), '1')
+            # E.g. the PKC service signs in while a listing waits for that
+            STORE['a'] = 'changed elsewhere'
+            self.assertEqual(utils.settings('a'), '1')
+            with utils.settings_batch():
+                utils.refresh_settings_batch()
+                self.assertEqual(utils.settings('a'), 'changed elsewhere')
+            # The outer batch uses the refreshed instance too
+            self.assertEqual(utils.settings('a'), 'changed elsewhere')
+        self.assertEqual(len(INSTANCES), 2)
+        # Without a batch there is nothing to refresh
+        utils.refresh_settings_batch()
+        self.assertEqual(len(INSTANCES), 2)
+
     def test_settings_batch_is_per_thread(self):
         utils = self.utils
         seen = []

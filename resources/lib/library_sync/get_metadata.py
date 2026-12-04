@@ -29,10 +29,11 @@ class GetMetadataThread(common.LibrarySyncMixin,
             if collection_match is None:
                 LOG.error('Could not download collections')
                 return
-            # Extract what we need to know
+            # Extract what we need to know. Download once per section
             collection_match = \
                 [(utils.cast(int, x.get('index')),
                   utils.cast(int, x.get('ratingKey'))) for x in collection_match]
+            item['section'].collection_match = collection_match
         item['children'] = {}
         for plex_set_id, set_name in api.collections():
             if self.should_cancel():

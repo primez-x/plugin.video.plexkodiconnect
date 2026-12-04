@@ -35,16 +35,18 @@ def __getattr__(name):
     raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
-# A lazily-created Session for ``authenticate=False`` calls (plex.tv,
-# discover.provider.plex.tv, metadata.provider.plex.tv).  These hosts are
-# hit repeatedly during Discover browsing and Watchlist status resolution.
-# Reusing a Session avoids a full TLS handshake (~80 ms) on every call.
-_DISCOVER_SESSION = None
+# A lazily-created Session per thread for ``authenticate=False`` calls
+# (plex.tv, discover.provider.plex.tv, metadata.provider.plex.tv).  These
+# hosts are hit repeatedly during Discover browsing and Watchlist status
+# resolution. Reusing a Session avoids a full TLS handshake (~80 ms) on every
+# call. A requests.Session is not thread-safe, and Starlight downloads with
+# several threads at once: every thread gets a separate Session.
+_DISCOVER_SESSIONS = threading.local()
 
 
 def _discover_session():
-    global _DISCOVER_SESSION
-    if _DISCOVER_SESSION is None:
+    session = getattr(_DISCOVER_SESSIONS, "session", None)
+    if session is None:
         requests = _requests()
         session = requests.Session()
         adapter = requests.adapters.HTTPAdapter(
@@ -52,8 +54,8 @@ def _discover_session():
         )
         session.mount("https://", adapter)
         session.mount("http://", adapter)
-        _DISCOVER_SESSION = session
-    return _DISCOVER_SESSION
+        _DISCOVER_SESSIONS.session = session
+    return session
 
 
 ###############################################################################
@@ -61,6 +63,41 @@ def _discover_session():
 LOG = getLogger("PLEX.download")
 
 ###############################################################################
+
+# Pooled connections to the PMS beyond the sync download threads, e.g. for
+# playback, Companion and widget requests running at the same time
+EXTRA_POOL_CONNECTIONS = 6
+MIN_POOL_MAXSIZE = 16
+
+
+def _pool_maxsize():
+    try:
+        threads = int(utils.settings("syncThreadNumber") or 10)
+    except ValueError:
+        threads = 10
+    return max(MIN_POOL_MAXSIZE, threads + EXTRA_POOL_CONNECTIONS)
+
+
+def _looks_like_json(response):
+    """
+    True if the PMS answered with JSON, judged by the Content-Type or the
+    first non-whitespace byte. Avoids a failing XML parse for every JSON
+    answer
+    """
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "json" in content_type:
+        return True
+    if "xml" in content_type:
+        return False
+    return response.content.lstrip()[:1] in (b"{", b"[")
+
+
+def _parse_xml(content):
+    """Returns the etree root of the XML content or None"""
+    try:
+        return utils.etree.fromstring(content)
+    except Exception:
+        return None
 
 
 class DownloadUtils(object):
@@ -113,8 +150,9 @@ class DownloadUtils(object):
         self.s = requests.Session()
 
         self.deviceId = clientinfo.getDeviceId()
-        # Attach authenticated header to the session
-        self.s.headers = clientinfo.getXArgsDeviceInfo()
+        # Attach authenticated header to the session. Keep the requests
+        # defaults such as "Accept-Encoding: gzip, deflate" and keep-alive
+        self.s.headers.update(clientinfo.getXArgsDeviceInfo())
         self.s.encoding = "utf-8"
         # Set SSL settings
         self.setSSL()
@@ -124,9 +162,13 @@ class DownloadUtils(object):
             self.count_error = 0
             self.count_unauthorized = 0
 
-        # Retry connections to the server
-        self.s.mount("http://", requests.adapters.HTTPAdapter(max_retries=1))
-        self.s.mount("https://", requests.adapters.HTTPAdapter(max_retries=1))
+        # Retry connections to the server. Keep a pooled connection for each
+        # sync download thread plus the service's other concurrent requests
+        pool_maxsize = _pool_maxsize()
+        self.s.mount("http://", requests.adapters.HTTPAdapter(
+            max_retries=1, pool_maxsize=pool_maxsize))
+        self.s.mount("https://", requests.adapters.HTTPAdapter(
+            max_retries=1, pool_maxsize=pool_maxsize))
 
         LOG.debug("Requests session started on: %s", app.CONN.server)
 
@@ -335,29 +377,32 @@ class DownloadUtils(object):
             elif r.status_code in (200, 201):
                 # 200: OK
                 # 201: Created
+                # Parse the likely format first, the other one as fallback
+                is_json = _looks_like_json(r)
+                if not is_json:
+                    xml = _parse_xml(r.content)
+                    if xml is not None:
+                        return xml
+                r.encoding = "utf-8"
+                if r.text == "":
+                    # Answer does not contain a body
+                    return True
                 try:
-                    # xml response
-                    r = utils.etree.fromstring(r.content)
-                    return r
+                    # UNICODE - JSON object
+                    return r.json()
                 except Exception:
-                    r.encoding = "utf-8"
-                    if r.text == "":
-                        # Answer does not contain a body
-                        return True
-                    try:
-                        # UNICODE - JSON object
-                        r = r.json()
-                        return r
-                    except Exception:
-                        if "200 OK" in r.text:
-                            # Received fucked up OK from PMS on playstate
-                            # update
-                            pass
-                        else:
-                            LOG.warn("Unable to convert the response for: " "%s", url)
-                            LOG.warn("Received headers were: %s", r.headers)
-                            LOG.warn("Received text: %s", r.text)
-                        return True
+                    xml = _parse_xml(r.content) if is_json else None
+                    if xml is not None:
+                        return xml
+                    if "200 OK" in r.text:
+                        # Received fucked up OK from PMS on playstate
+                        # update
+                        pass
+                    else:
+                        LOG.warn("Unable to convert the response for: " "%s", url)
+                        LOG.warn("Received headers were: %s", r.headers)
+                        LOG.warn("Received text: %s", r.text)
+                    return True
             elif r.status_code == 403:
                 # E.g. deleting a PMS item
                 LOG.warn("PMS sent 403: Forbidden error for url %s", url)

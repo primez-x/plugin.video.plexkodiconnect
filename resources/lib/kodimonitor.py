@@ -44,6 +44,18 @@ KODI_PLAYLIST_CHANGE_METHODS = frozenset((
 ))
 
 WAIT_BEFORE_INIT_STREAMS = 6
+# Kodi may report the playing item late after Player.OnPlay: until then,
+# Player.GetItem returns nothing or the previous item. Ask again this often,
+# at most JSON_ITEM_ATTEMPTS times (1 second)
+JSON_ITEM_RETRY_SECONDS = 0.1
+JSON_ITEM_ATTEMPTS = 10
+# Player.OnPlay item types Player.GetItem must report for the same item
+JSON_ITEM_LIBRARY_TYPES = frozenset(('movie', 'episode', 'musicvideo', 'song'))
+# Seconds the network gets after Kodi woke up before PKC checks the PMS
+# connection again
+WAKE_RECONNECT_DELAY_SECONDS = 10
+# Seconds after the screensaver ended before a library sync starts
+SCREENSAVER_SYNC_DELAY_SECONDS = 5
 ADDITIONAL_WAIT_BEFORE_INIT_STREAMS = 10
 UPNEXT_HANDOFF_TOKEN_SECONDS = 7200.0
 UPNEXT_HANDOFF_START_SECONDS = 120.0
@@ -596,7 +608,17 @@ class KodiMonitor(xbmc.Monitor):
     """
 
     def __init__(self):
-        self._already_slept = False
+        # True once _json_item() waited for Kodi for the current playback
+        self._json_item_settled = False
+        # The last playing item Kodi reported, (kodi_id, kodi_type, path)
+        self._previous_json_item = None
+        # (kodi_id, kodi_type) of the library item of the last playback start
+        self._previous_kodi_item = None
+        # Library type Player.OnPlay reported for the current playback
+        self._expected_json_type = None
+        # monotonic() deadlines of notifications, see run_due_tasks()
+        self._reconnect_at = None
+        self._screensaver_sync_at = None
         xbmc.Monitor.__init__(self)
         for playerid in app.PLAYSTATE.player_states:
             app.PLAYSTATE.player_states[playerid] = copy.deepcopy(app.PLAYSTATE.template)
@@ -654,7 +676,7 @@ class KodiMonitor(xbmc.Monitor):
             # A seek or playback-state transition invalidates the next marker
             # deadline. The next service tick must re-read player time once,
             # then can return to deadline-driven scheduling.
-            skip_plex_markers.reset_runtime()
+            skip_plex_markers.reset_schedule()
         elif signal == DISCOVER_REFRESH_MESSAGE:
             event = getattr(app.APP, 'discover_refresh_event', None)
             if event is not None:
@@ -686,16 +708,33 @@ class KodiMonitor(xbmc.Monitor):
             # Connection is going to sleep
             LOG.info("Marking the server as offline. SystemOnSleep activated.")
         elif method == "System.OnWake":
-            # Allow network to wake up
-            self.waitForAbort(10)
-            app.CONN.online = False
+            # Allow network to wake up. Never block Kodi's notifications for
+            # that: the service loop runs run_due_tasks()
+            self._reconnect_at = monotonic() + WAKE_RECONNECT_DELAY_SECONDS
         elif method == "GUI.OnScreensaverDeactivated":
-            if utils.settings('dbSyncScreensaver') == "true":
-                self.waitForAbort(5)
-                app.SYNC.run_lib_scan = 'full'
+            if utils.cached_setting('dbSyncScreensaver') == "true":
+                self._screensaver_sync_at = (monotonic() +
+                                             SCREENSAVER_SYNC_DELAY_SECONDS)
         elif method == "System.OnQuit":
             LOG.info('Kodi OnQuit detected - shutting down')
             app.APP.stop_pkc = True
+
+    def run_due_tasks(self):
+        """
+        Called by the service main loop: runs the actions notifications
+        scheduled for later, once they are due
+        """
+        if self._reconnect_at is None and self._screensaver_sync_at is None:
+            return
+        now = monotonic()
+        if self._reconnect_at is not None and now >= self._reconnect_at:
+            self._reconnect_at = None
+            # Check the PMS connection again
+            app.CONN.online = False
+        if (self._screensaver_sync_at is not None and
+                now >= self._screensaver_sync_at):
+            self._screensaver_sync_at = None
+            app.SYNC.run_lib_scan = 'full'
 
     def _playlist_onadd(self, data):
         """
@@ -773,18 +812,8 @@ class KodiMonitor(xbmc.Monitor):
         except exceptions.PlaylistError:
             LOG.info('Could not build Plex playlist for: %s', items)
 
-    def _json_item(self, playerid):
-        """
-        Uses JSON RPC to get the playing item's info and returns the tuple
-            kodi_id, kodi_type, path
-        or None each time if not found.
-        """
-        if not self._already_slept:
-            # SLEEP before calling this for the first time just after playback
-            # start as Kodi updates this info very late!! Might get previous
-            # element otherwise
-            self._already_slept = True
-            self.waitForAbort(1)
+    @staticmethod
+    def _query_json_item(playerid):
         try:
             json_item = js.get_item(playerid)
         except KeyError:
@@ -795,6 +824,33 @@ class KodiMonitor(xbmc.Monitor):
                 json_item.get('type'),
                 json_item.get('file'))
 
+    def _json_item(self, playerid):
+        """
+        Uses JSON RPC to get the playing item's info and returns the tuple
+            kodi_id, kodi_type, path
+        or None each time if not found.
+        """
+        item = self._query_json_item(playerid)
+        if not self._json_item_settled:
+            # Just after playback start, Kodi might still report nothing or
+            # the previous item: ask again shortly
+            self._json_item_settled = True
+            for _ in range(JSON_ITEM_ATTEMPTS - 1):
+                if ((item[0] or item[2]) and
+                        item != self._previous_json_item and
+                        (not item[0] or
+                         item[:2] != self._previous_kodi_item) and
+                        self._expected_json_type in (None, item[1])):
+                    break
+                if self.waitForAbort(JSON_ITEM_RETRY_SECONDS):
+                    break
+                item = self._query_json_item(playerid)
+        if item[0] or item[2]:
+            # Kodi reporting this item again at the next playback start
+            # would be outdated
+            self._previous_json_item = item
+        return item
+
     def PlayBackStart(self, data):
         """
         Called whenever playback is started. Example data:
@@ -804,7 +860,13 @@ class KodiMonitor(xbmc.Monitor):
         }
         Unfortunately when using Widgets, Kodi doesn't tell us shit
         """
-        self._already_slept = False
+        self._json_item_settled = False
+        try:
+            self._expected_json_type = data['item'].get('type')
+        except (TypeError, KeyError, AttributeError):
+            self._expected_json_type = None
+        if self._expected_json_type not in JSON_ITEM_LIBRARY_TYPES:
+            self._expected_json_type = None
         skip_plex_markers.reset_runtime(clear_properties=True)
         # Get the type of media we're playing
         try:
@@ -923,6 +985,11 @@ class KodiMonitor(xbmc.Monitor):
                 container_key = '/playQueues/%s' % playqueue.id
             else:
                 container_key = '/library/metadata/%s' % plex_id
+        if kodi_id:
+            # Kodi reporting this library item again at the next playback
+            # start would be outdated, whatever path Kodi reports with the
+            # item
+            self._previous_kodi_item = (kodi_id, kodi_type)
         if plex_type == v.PLEX_TYPE_EPISODE and \
                 xbmc.getCondVisibility('System.AddonIsEnabled(service.upnext)'):
             # Let's use Up Next if the add-on is activated REGARDLESS of
@@ -931,9 +998,9 @@ class KodiMonitor(xbmc.Monitor):
         else:
             upnext_integration = False
         # Mechanik for Plex skip intro/credits/commercials feature
-        if utils.settings('enableSkipIntro') == 'true' \
-                or utils.settings('enableSkipCredits') == 'true' \
-                or utils.settings('enableSkipCommercials') == 'true':
+        if utils.cached_setting('enableSkipIntro') == 'true' \
+                or utils.cached_setting('enableSkipCredits') == 'true' \
+                or utils.cached_setting('enableSkipCommercials') == 'true':
             status['markers'] = item.api.markers()
             status['markers_hidden'] = {}
             status['first_credits_marker'] = item.api.first_credits_marker()
@@ -944,7 +1011,9 @@ class KodiMonitor(xbmc.Monitor):
             status['first_credits_marker'] = item.api.first_credits_marker()
             status['final_credits_marker'] = item.api.final_credits_marker()
 
-        if item.playmethod is None and path and not path.startswith('plugin://'):
+        kodi_direct_path = (item.playmethod is None and bool(path) and
+                            not path.startswith('plugin://'))
+        if kodi_direct_path:
             item.playmethod = v.PLAYBACK_METHOD_DIRECT_PATH
         item.playerid = playerid
         playback_generation = getattr(
@@ -965,6 +1034,7 @@ class KodiMonitor(xbmc.Monitor):
         status['plex_id'] = plex_id
         status['plex_type'] = plex_type
         status['playmethod'] = item.playmethod
+        status['kodi_direct_path'] = kodi_direct_path
         status['playcount'] = item.playcount
         status['external_player'] = app.APP.player.isExternalPlayer() == 1
         LOG.debug('Set the player state: %s', status)
@@ -1125,6 +1195,10 @@ def _record_playstate(status, ended):
         gui_refresh.refresh_sidepanel_containers((
             (status['plex_id'], status['plex_type']),
         ))
+    if status.get('kodi_direct_path'):
+        # Kodi played its library file directly: it added no plugin:// file
+        # entry that needs to be cleaned up
+        return
     task = backgroundthread.FunctionAsTask(_clean_file_table, None)
     backgroundthread.BGThreader.addTasksToFront([task])
 

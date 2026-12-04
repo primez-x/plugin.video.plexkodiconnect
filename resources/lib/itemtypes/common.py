@@ -47,14 +47,15 @@ class ItemBase(object):
         # Set by update_userdata() once it changed a playstate or user rating
         # in the Kodi DB
         self.userdata_changed = False
+        # Optional set of the Kodi file ids shared by several episodes, see
+        # playstate.merged(). Set by a full sync for the current DB batch
+        self.shared_file_ids = None
         self.plexdb = plexdb
         self.kodidb = kodidb
         self.plexconn = plexdb.plexconn if plexdb else None
         self.plexcursor = plexdb.cursor if plexdb else None
         self.kodiconn = kodidb.kodiconn if kodidb else None
         self.kodicursor = kodidb.cursor if kodidb else None
-        self.artconn = kodidb.artconn if kodidb else None
-        self.artcursor = kodidb.artcursor if kodidb else None
 
     def __enter__(self):
         """
@@ -65,17 +66,14 @@ class ItemBase(object):
             KODIDB_LOCK.acquire()
         self.plexconn = None
         self.kodiconn = None
-        self.artconn = None
         try:
             self.plexconn = db.connect('plex')
             self.plexcursor = self.plexconn.cursor()
             self.kodiconn = db.connect(self.kodi_db_kind)
             self.kodicursor = self.kodiconn.cursor()
-            self.artconn = db.connect('texture')
-            self.artcursor = self.artconn.cursor()
         except BaseException:
             # __exit__ will not run - close connections and release the locks
-            for conn in (self.plexconn, self.kodiconn, self.artconn):
+            for conn in (self.plexconn, self.kodiconn):
                 if conn:
                     conn.close()
             if self.lock:
@@ -83,9 +81,9 @@ class ItemBase(object):
                 KODIDB_LOCK.release()
             raise
         self.plexdb = PlexDB(plexconn=self.plexconn, lock=False)
+        # Opens the texture DB only once artwork is deleted
         self.kodidb = self.kodi_db_class(texture_db=True,
                                          kodiconn=self.kodiconn,
-                                         artconn=self.artconn,
                                          lock=False)
         return self
 
@@ -100,15 +98,15 @@ class ItemBase(object):
                 return False
             self.plexconn.commit()
             self.kodiconn.commit()
-            if self.artconn:
-                self.artconn.commit()
+            if self.kodidb.artconn:
+                self.kodidb.artconn.commit()
             committed = True
             return self
         finally:
             self.plexconn.close()
             self.kodiconn.close()
-            if self.artconn:
-                self.artconn.close()
+            if self.kodidb.artconn:
+                self.kodidb.artconn.close()
             if self.lock:
                 PLEXDB_LOCK.release()
                 KODIDB_LOCK.release()
@@ -119,9 +117,9 @@ class ItemBase(object):
         self.plexconn.execute('BEGIN')
         self.kodiconn.commit()
         self.kodiconn.execute('BEGIN')
-        if self.artconn:
-            self.artconn.commit()
-            self.artconn.execute('BEGIN')
+        if self.kodidb.artconn:
+            self.kodidb.artconn.commit()
+            self.kodidb.artconn.execute('BEGIN')
 
     def set_fanart(self, artworks, kodi_id, kodi_type):
         """

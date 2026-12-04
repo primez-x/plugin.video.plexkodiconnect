@@ -1,7 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 import logging
+import socket
+from threading import Lock
+
 import requests
+import requests.adapters
 
 from .processing import process_command
 from .common import communicate, log_error, create_requests_session, \
@@ -11,16 +15,112 @@ from .. import utils
 from .. import backgroundthread
 from .. import app
 
-# Timeout (connection timeout, read timeout)
-# The later is up to 20 seconds, if the PMS has nothing to tell us
-# THIS WILL PREVENT PKC FROM SHUTTING DOWN CORRECTLY
-TIMEOUT = (5.0, 4.0)
+# Timeout (connection timeout, read timeout). The PMS holds a poll for about
+# 20 seconds if it has nothing to tell us: wait longer than that. cancel() and
+# suspend() shut down the socket of a running poll, so PKC still stops at once.
+# Only the TCP connect (at most the connection timeout) cannot be interrupted
+TIMEOUT = (5.0, 25.0)
 
 # Max. timeout for the Polling: 2 ^ MAX_TIMEOUT
 # Corresponds to 2 ^ 7 = 128 seconds
 MAX_TIMEOUT = 7
 
 log = logging.getLogger('PLEX.companion.polling')
+
+
+def _shutdown(sock):
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        # Already closed
+        pass
+
+
+class AbortableAdapter(requests.adapters.HTTPAdapter):
+    """
+    Lets another thread end the request of this adapter that waits for the
+    PMS, also through a proxy: abort() shuts down the socket of the request.
+    While should_abort() returns True, every socket this adapter connects or
+    reuses is shut down at once, e.g. if abort() came before the socket
+    existed
+    """
+    def __init__(self, should_abort):
+        self.should_abort = should_abort
+        self._lock = Lock()
+        # The connection of the latest request
+        self.connection = None
+        # A duplicate of the socket of a connection still in the TLS
+        # handshake. The TLS socket replaces the original socket only once the
+        # handshake is done; a shutdown of the duplicate also ends the
+        # handshake
+        self._connecting = None
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self._make_abortable(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        new = proxy not in self.proxy_manager
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        if new:
+            self._make_abortable(manager)
+        return manager
+
+    def _make_abortable(self, manager):
+        adapter = self
+
+        def abortable(pool_class):
+            class Connection(pool_class.ConnectionCls):
+                def _new_conn(self):
+                    sock = super()._new_conn()
+                    adapter._watch_connecting(sock)
+                    return sock
+
+                def connect(self):
+                    try:
+                        super().connect()
+                    finally:
+                        adapter._use(self, connected=True)
+
+            class Pool(pool_class):
+                ConnectionCls = Connection
+
+                def _get_conn(self, *args, **kwargs):
+                    conn = super()._get_conn(*args, **kwargs)
+                    adapter._use(conn)
+                    return conn
+            return Pool
+
+        manager.pool_classes_by_scheme = {
+            scheme: abortable(pool_class)
+            for scheme, pool_class in manager.pool_classes_by_scheme.items()}
+
+    def _watch_connecting(self, sock):
+        with self._lock:
+            self._connecting = sock.dup()
+            if self.should_abort():
+                _shutdown(self._connecting)
+
+    def _use(self, conn, connected=False):
+        with self._lock:
+            if connected and self._connecting is not None:
+                self._connecting.close()
+                self._connecting = None
+            self.connection = conn
+            if self.should_abort():
+                _shutdown(conn.sock)
+
+    def abort(self):
+        """
+        Shuts down the socket of the latest request, if still open. Make
+        should_abort() return True before the call
+        """
+        with self._lock:
+            _shutdown(self._connecting)
+            _shutdown(getattr(self.connection, 'sock', None))
 
 
 class Polling(backgroundthread.KillableThread):
@@ -33,6 +133,10 @@ class Polling(backgroundthread.KillableThread):
 
     def __init__(self, playstate_mgr):
         self.s = None
+        self._adapter = None
+        # True from cancel() or suspend() on until the poll loop checks
+        # should_cancel() and should_suspend() again: ends the poll
+        self._aborted = False
         self.playstate_mgr = playstate_mgr
         self._sleep_timer = 0
         self.ok_msg = b_ok_message()
@@ -41,8 +145,40 @@ class Polling(backgroundthread.KillableThread):
     def _get_requests_session(self):
         if self.s is None:
             log.debug('Creating new requests session')
-            self.s = create_requests_session()
+            session = create_requests_session()
+            self._adapter = AbortableAdapter(lambda: self._aborted)
+            session.mount('http://', self._adapter)
+            session.mount('https://', self._adapter)
+            self.s = session
         return self.s
+
+    def _abort_request(self):
+        self._aborted = True
+        adapter = self._adapter
+        if adapter is not None:
+            adapter.abort()
+
+    def cancel(self):
+        super().cancel()
+        # End a poll waiting for the PMS right away
+        self._abort_request()
+
+    def suspend(self, block=False, timeout=None):
+        super().suspend(timeout=timeout)
+        # Do not keep the caller waiting for a poll to end
+        self._abort_request()
+        if block:
+            super().suspend(block=True, timeout=timeout)
+
+    def sleep(self, timeout):
+        """
+        Like KillableThread.sleep(), but does not sleep after cancel() or
+        suspend() even if they came just before the sleep started
+        """
+        self._is_not_asleep.clear()
+        if not (self.should_cancel() or self.should_suspend()):
+            self._is_not_asleep.wait(timeout)
+        self._is_not_asleep.set()
 
     def close_requests_session(self):
         try:
@@ -94,7 +230,11 @@ class Polling(backgroundthread.KillableThread):
             log.info("----===## PollCompanion stopped ##===----")
 
     def _run(self):
-        while not self.should_cancel():
+        while True:
+            # A cancel() or suspend() from now on ends the next poll
+            self._aborted = False
+            if self.should_cancel():
+                break
             if self.should_suspend():
                 self.close_requests_session()
                 if self.wait_while_suspended():

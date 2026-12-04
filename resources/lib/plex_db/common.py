@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 from threading import Lock
 
+from .movies import MOVIE_COLUMNS
 from .. import db, variables as v
 
 PLEXDB_LOCK = Lock()
@@ -21,18 +22,17 @@ class PlexDBBase(object):
     """
     Plex database methods used for all types of items.
     """
-    def __init__(self, plexconn=None, lock=True, copy=False):
+    def __init__(self, plexconn=None, lock=True):
         # Allows us to use this class with a cursor instead of context mgr
         self.plexconn = plexconn
         self.cursor = self.plexconn.cursor() if self.plexconn else None
         self.lock = lock
-        self.copy = copy
 
     def __enter__(self):
         if self.lock:
             PLEXDB_LOCK.acquire()
         try:
-            self.plexconn = db.connect('plex-copy' if self.copy else 'plex')
+            self.plexconn = db.connect('plex')
         except BaseException:
             # __exit__ will not run - release the lock
             if self.lock:
@@ -129,20 +129,32 @@ class PlexDBBase(object):
         """
         if kodi_type not in SUPPORTED_KODI_TYPES:
             return
-        self.cursor.execute('SELECT * from %s WHERE kodi_id = ? LIMIT 1'
-                            % v.PLEX_TYPE_FROM_KODI_TYPE[kodi_type],
+        plex_type = v.PLEX_TYPE_FROM_KODI_TYPE[kodi_type]
+        # An update of PKC added a column to the movie table, see
+        # MOVIE_COLUMNS. The columns of the other tables never changed
+        columns = MOVIE_COLUMNS if plex_type == v.PLEX_TYPE_MOVIE else '*'
+        self.cursor.execute('SELECT %s from %s WHERE kodi_id = ? LIMIT 1'
+                            % (columns, plex_type),
                             (kodi_id, ))
-        method = getattr(self, 'entry_to_%s' % v.PLEX_TYPE_FROM_KODI_TYPE[kodi_type])
+        method = getattr(self, 'entry_to_%s' % plex_type)
         return method(self.cursor.fetchone())
 
-    def plex_id_by_last_sync(self, plex_type, last_sync, limit):
+    def plex_ids(self, plex_type):
         """
-        Returns an iterator for all items where the last_sync is NOT identical
+        Returns a list of the plex_ids of all items of plex_type
         """
-        query = '''
-            SELECT plex_id FROM %s WHERE last_sync <> ? LIMIT %s
-        ''' % (plex_type, limit)
-        return (x[0] for x in self.cursor.execute(query, (last_sync, )))
+        self.cursor.execute('SELECT plex_id FROM %s' % plex_type)
+        return [x[0] for x in self.cursor.fetchall()]
+
+    def checksums(self, plex_type, section_id):
+        """
+        Returns {plex_id: checksum} for all items of plex_type in the library
+        section section_id
+        """
+        self.cursor.execute('SELECT plex_id, checksum FROM %s '
+                            'WHERE section_id = ?' % plex_type,
+                            (section_id, ))
+        return dict(self.cursor.fetchall())
 
     def checksum(self, plex_id, plex_type):
         """
@@ -154,13 +166,6 @@ class PlexDBBase(object):
             return self.cursor.fetchone()[0]
         except TypeError:
             pass
-
-    def update_last_sync(self, plex_id, plex_type, last_sync):
-        """
-        Sets a new timestamp for plex_id
-        """
-        self.cursor.execute('UPDATE %s SET last_sync = ? WHERE plex_id = ?' % plex_type,
-                            (last_sync, plex_id))
 
     def remove(self, plex_id, plex_type):
         """
@@ -347,31 +352,40 @@ def initialize():
             ''')
             # DB indicees for faster lookups
             commands = (
-                'CREATE INDEX IF NOT EXISTS ix_movie_1 ON movie (last_sync)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_movie_2 ON movie (kodi_id)',
                 'CREATE INDEX IF NOT EXISTS ix_movie_3 ON movie (plex_guid)',
-                'CREATE INDEX IF NOT EXISTS ix_show_1 ON show (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_movie_4 ON movie (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_show_2 ON show (kodi_id)',
                 'CREATE INDEX IF NOT EXISTS ix_show_3 ON show (plex_guid)',
-                'CREATE INDEX IF NOT EXISTS ix_season_1 ON season (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_show_4 ON show (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_season_2 ON season (kodi_id)',
                 'CREATE INDEX IF NOT EXISTS ix_season_3 ON season (plex_guid)',
-                'CREATE INDEX IF NOT EXISTS ix_episode_1 ON episode (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_season_4 ON season (show_id)',
+                'CREATE INDEX IF NOT EXISTS ix_season_5 ON season (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_episode_2 ON episode (kodi_id)',
                 'CREATE INDEX IF NOT EXISTS ix_episode_3 ON episode (plex_guid)',
                 'CREATE INDEX IF NOT EXISTS ix_episode_4 ON episode (show_id)',
                 'CREATE INDEX IF NOT EXISTS ix_episode_5 ON episode (season_id)',
-                'CREATE INDEX IF NOT EXISTS ix_artist_1 ON artist (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_episode_6 ON episode (kodi_fileid)',
+                'CREATE INDEX IF NOT EXISTS ix_episode_7 ON episode (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_artist_2 ON artist (kodi_id)',
-                'CREATE INDEX IF NOT EXISTS ix_album_1 ON album (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_artist_3 ON artist (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_album_2 ON album (kodi_id)',
-                'CREATE INDEX IF NOT EXISTS ix_track_1 ON track (last_sync)',
+                'CREATE INDEX IF NOT EXISTS ix_album_3 ON album (artist_id)',
+                'CREATE INDEX IF NOT EXISTS ix_album_4 ON album (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_track_2 ON track (kodi_id)',
+                'CREATE INDEX IF NOT EXISTS ix_track_3 ON track (album_id)',
+                'CREATE INDEX IF NOT EXISTS ix_track_4 ON track (artist_id)',
+                'CREATE INDEX IF NOT EXISTS ix_track_5 ON track (section_id)',
                 'CREATE UNIQUE INDEX IF NOT EXISTS ix_playlists_2 ON playlists (kodi_path)',
                 'CREATE INDEX IF NOT EXISTS ix_playlists_3 ON playlists (kodi_hash)',
             )
             for cmd in commands:
                 plexdb.cursor.execute(cmd)
+            # Full syncs no longer look items up by their last_sync
+            for table in ('movie', 'show', 'season', 'episode', 'artist',
+                          'album', 'track'):
+                plexdb.cursor.execute('DROP INDEX IF EXISTS ix_%s_1' % table)
 
 
 def wipe(table=None):

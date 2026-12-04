@@ -27,16 +27,14 @@ class KodiVideoDB(common.KodiDBBase):
     db_kind = 'video'
 
     @db.catch_operationalerrors
-    def create_kodi_db_indicees(self):
+    def drop_redundant_indices(self):
         """
-        Index the "actors" because we got a TON - speed up SELECT and WHEN
+        Removes indices older PKC versions created on the primary keys
+        actor.actor_id and files.idFile. SQLite indexes them already; every
+        write paid for the copies
         """
-        commands = (
-            'CREATE UNIQUE INDEX IF NOT EXISTS ix_actor_2 ON actor (actor_id);',
-            'CREATE UNIQUE INDEX IF NOT EXISTS ix_files_2 ON files (idFile);',
-        )
-        for cmd in commands:
-            self.cursor.execute(cmd)
+        for index in ('ix_actor_2', 'ix_files_2'):
+            self.cursor.execute('DROP INDEX IF EXISTS %s' % index)
 
     @db.catch_operationalerrors
     def setup_path_table(self):
@@ -236,11 +234,17 @@ class KodiVideoDB(common.KodiDBBase):
         first_id = first_id if first_id is not None else 1
         entry_ids = []
         for entry in entries:
-            self.cursor.execute('''
-                SELECT %s FROM %s WHERE name = ? COLLATE NOCASE LIMIT 1
-            ''' % (key, table), (entry, ))
+            # The exact match uses the index on name, then ignore the case
+            self.cursor.execute('SELECT %s FROM %s WHERE name = ? LIMIT 1'
+                                % (key, table), (entry, ))
+            row = self.cursor.fetchone()
+            if row is None:
+                self.cursor.execute('''
+                    SELECT %s FROM %s WHERE name = ? COLLATE NOCASE LIMIT 1
+                ''' % (key, table), (entry, ))
+                row = self.cursor.fetchone()
             try:
-                entry_id = self.cursor.fetchone()[0]
+                entry_id = row[0]
             except TypeError:
                 self.cursor.execute('INSERT INTO %s(name) VALUES(?)' % table,
                                     (entry, ))
@@ -595,28 +599,19 @@ class KodiVideoDB(common.KodiDBBase):
 
         Returns None if not found OR if too many entries were found
         """
-        self.cursor.execute('SELECT idFile, idPath FROM files WHERE strFilename = ?',
-                            (filename,))
-        files = self.cursor.fetchall()
-        if len(files) == 0:
-            LOG.debug('Did not find any file, abort')
-            return
-        # result will contain a list of all idFile with matching filename and
-        # matching path
-        result = []
-        for file in files:
-            # Use idPath to get path as a string
-            self.cursor.execute('SELECT strPath FROM path WHERE idPath = ?',
-                                (file[1], ))
-            try:
-                path_str = self.cursor.fetchone()[0]
-            except TypeError:
-                # idPath not found; skip
-                continue
-            # For whatever reason, double might have become triple
-            path_str = path_str.replace('///', '//').replace('\\\\\\', '\\\\')
-            if path_str == path:
-                result.append(file[0])
+        # Indexed look-up first: path, then file in that path
+        self.cursor.execute('''
+            SELECT files.idFile FROM path
+            INNER JOIN files ON files.idPath = path.idPath
+            WHERE path.strPath = ? AND files.strFilename = ?
+            ORDER BY files.idFile
+        ''', (path, filename))
+        result = [x[0] for x in self.cursor.fetchall()]
+        if not result:
+            result = self._file_ids_with_unclean_path(filename, path)
+            if result is None:
+                LOG.debug('Did not find any file, abort')
+                return
         if len(result) == 0:
             LOG.info('Did not find matching paths, abort')
             return
@@ -645,6 +640,34 @@ class KodiVideoDB(common.KodiDBBase):
                 LOG.debug('Did not find a video DB match')
                 return
         return movie_id, typus
+
+    def _file_ids_with_unclean_path(self, filename, path):
+        """
+        Returns the idFiles of filename whose Kodi path matches path once
+        cleaned up, or None if there is no file filename at all
+        """
+        self.cursor.execute('SELECT idFile, idPath FROM files WHERE strFilename = ?',
+                            (filename,))
+        files = self.cursor.fetchall()
+        if len(files) == 0:
+            return
+        # result will contain a list of all idFile with matching filename and
+        # matching path
+        result = []
+        for file in files:
+            # Use idPath to get path as a string
+            self.cursor.execute('SELECT strPath FROM path WHERE idPath = ?',
+                                (file[1], ))
+            try:
+                path_str = self.cursor.fetchone()[0]
+            except TypeError:
+                # idPath not found; skip
+                continue
+            # For whatever reason, double might have become triple
+            path_str = path_str.replace('///', '//').replace('\\\\\\', '\\\\')
+            if path_str == path:
+                result.append(file[0])
+        return result
 
     def file_id_from_id(self, kodi_id, kodi_type):
         """

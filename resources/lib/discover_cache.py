@@ -110,6 +110,14 @@ CACHE_POLICIES = {
         "max_raw_bytes": 4 * 1024 * 1024,
     },
 }
+# Seconds a Plex JSON answer (MediaContainer) stays fresh, see read_json().
+# Not revalidated in the background: an older answer is downloaded again
+JSON_CACHE_SECONDS = {
+    "starlight_hub": 2 * 60 * 60,
+    "starlight_detail": 24 * 60 * 60,
+}
+# Keeps JSON records apart from XML records of the same URL
+JSON_KEY_PREFIX = "json:"
 # A Watchlist cached under an earlier URL is never read again and ages out
 WATCHLIST_URL = plex_discover.WATCHLIST_URL
 REFRESH_HOSTS = {
@@ -129,11 +137,21 @@ REFRESH_HOSTS = {
 }
 
 
+# (token, account hash) of the last account_hash_for_token() call
+_ACCOUNT_HASH = (None, None)
+
+
 def account_hash_for_token(token):
     """Return a non-secret stable cache namespace for a Plex access token."""
+    global _ACCOUNT_HASH
     if not token:
         return None
-    return sha256(str(token).encode("utf-8")).hexdigest()
+    token = str(token)
+    cached_token, account_hash = _ACCOUNT_HASH
+    if cached_token != token:
+        account_hash = sha256(token.encode("utf-8")).hexdigest()
+        _ACCOUNT_HASH = (token, account_hash)
+    return account_hash
 
 
 def active_account_hash():
@@ -443,9 +461,11 @@ def _load_l1(url, account_hash=None):
     return stored_at, xmls
 
 
-def _store_l1(url, xmls, stored_at=None, account_hash=None):
+def _store_l1(url, xmls, stored_at=None, account_hash=None, encoded=None):
+    """encoded: _encode_xmls(xmls) if the caller has it already"""
     key = _l1_key(url, account_hash)
-    encoded = _encode_xmls(xmls)
+    if encoded is None:
+        encoded = _encode_xmls(xmls)
     if key is None or encoded is None or len(encoded) > CACHE_L1_MAX_ENCODED_BYTES:
         return False
     if not _window_set(_payload_property(key), encoded):
@@ -453,6 +473,14 @@ def _store_l1(url, xmls, stored_at=None, account_hash=None):
     _window_set(_updated_property(key), str(stored_at or time()))
     _remember_l1_key(key)
     return True
+
+
+def _l1_encoded(encoded, cache_kind):
+    """
+    The encoded payload of a source record as an L1 payload, or None if it
+    must be encoded again: L1 decodes at most CACHE_MAX_RAW_BYTES
+    """
+    return encoded if _max_raw_bytes(cache_kind) <= CACHE_MAX_RAW_BYTES else None
 
 
 def _source_path(url, account_hash=None):
@@ -507,18 +535,9 @@ def _write_json(filename, record):
             os.utime(temporary, (timestamp, timestamp))
         except OSError:
             pass
+        # A cache: the rename may get lost in a power cut, then the record
+        # is missing. No need to sync the directory as well
         os.replace(temporary, filename)
-        try:
-            directory_fd = os.open(directory, os.O_RDONLY)
-        except OSError:
-            directory_fd = None
-        if directory_fd is not None:
-            try:
-                os.fsync(directory_fd)
-            except OSError:
-                pass
-            finally:
-                os.close(directory_fd)
         return True
     except (OSError, TypeError, ValueError) as err:
         LOG.debug("Could not persist Plex Discover cache record %s: %s", filename, err)
@@ -636,7 +655,8 @@ def read_xml(url, cache_kind, item_key=None, stale_seconds=None):
         if not account_matches(account_hash):
             return CACHE_MISS, None
         _touch_record(filename)
-        _store_l1(url, xmls, record.get("stored_at"), account_hash)
+        _store_l1(url, xmls, record.get("stored_at"), account_hash,
+                  _l1_encoded(record.get("payload"), cache_kind))
         return freshness, xmls
     except Exception as err:
         LOG.debug("Could not read Plex Discover cache for %s: %s", url, err)
@@ -739,11 +759,61 @@ def put_xml(url, xmls, cache_kind=None, account_hash=None, generation=None):
                 _payload_record(encoded, stored_at, cache_kind, account_hash),
             )
             if stored:
-                _store_l1(url, xmls, stored_at, account_hash)
+                _store_l1(url, xmls, stored_at, account_hash,
+                          _l1_encoded(encoded, cache_kind))
                 _request_maintenance()
             return stored
     except Exception as err:
         LOG.debug("Could not store Plex Discover cache for %s: %s", url, err)
+        return False
+
+
+def read_json(url, cache_kind):
+    """Return the fresh cached JSON payload of url for the active account."""
+    fresh_seconds = JSON_CACHE_SECONDS.get(cache_kind)
+    account_hash = active_account_hash()
+    if fresh_seconds is None or account_hash is None:
+        return None
+    try:
+        filename = _source_path(JSON_KEY_PREFIX + url, account_hash)
+        record = _load_source_record(filename, cache_kind, account_hash)
+        if (
+            record is None
+            or _record_freshness(filename, record, fresh_seconds) != CACHE_FRESH
+        ):
+            return None
+        payload = record.get("payload")
+        if not isinstance(payload, dict) or not account_matches(account_hash):
+            return None
+        _touch_record(filename)
+        return payload
+    except Exception as err:
+        LOG.debug("Could not read Plex JSON cache for %s: %s", url, err)
+        return None
+
+
+def put_json(url, payload, cache_kind, account_hash):
+    """Persist one bounded JSON payload of url for account_hash."""
+    if cache_kind not in JSON_CACHE_SECONDS or not account_matches(account_hash):
+        return False
+    filename = _source_path(JSON_KEY_PREFIX + url, account_hash)
+    if filename is None or not isinstance(payload, dict):
+        return False
+    try:
+        if len(json.dumps(payload, separators=(",", ":"))) > CACHE_MAX_ENCODED_BYTES:
+            return False
+        with _static_lock() as locked:
+            if not locked or not account_matches(account_hash):
+                return False
+            stored = _write_json(
+                filename,
+                _payload_record(payload, time(), cache_kind, account_hash),
+            )
+            if stored:
+                _request_maintenance()
+            return stored
+    except Exception as err:
+        LOG.debug("Could not store Plex JSON cache for %s: %s", url, err)
         return False
 
 

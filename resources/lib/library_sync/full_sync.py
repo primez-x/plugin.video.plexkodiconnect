@@ -12,7 +12,7 @@ from .fill_metadata_queue import FillMetadataQueue
 from .process_metadata import ProcessMetadataThread
 from . import common, sections
 from .. import utils, timing, backgroundthread as bg, variables as v, app
-from .. import plex_functions as PF, itemtypes, path_ops, playstate
+from .. import plex_functions as PF, itemtypes, playstate
 
 if common.PLAYLIST_SYNC_ENABLED:
     from .. import playlists
@@ -32,6 +32,15 @@ XML_QUEUE_SIZE = 500
 # Safety margin to filter PMS items - how many seconds to look into the past?
 UPDATED_AT_SAFETY = 60 * 5
 LAST_VIEWED_AT_SAFETY = 60 * 5
+# {plex_type: ((XML attribute, plex_type), ...)}: the parents a PMS item names
+PARENT_KEYS = {
+    v.PLEX_TYPE_SEASON: (('parentRatingKey', v.PLEX_TYPE_SHOW), ),
+    v.PLEX_TYPE_EPISODE: (('parentRatingKey', v.PLEX_TYPE_SEASON),
+                          ('grandparentRatingKey', v.PLEX_TYPE_SHOW)),
+    v.PLEX_TYPE_ALBUM: (('parentRatingKey', v.PLEX_TYPE_ARTIST), ),
+    v.PLEX_TYPE_SONG: (('parentRatingKey', v.PLEX_TYPE_ALBUM),
+                       ('grandparentRatingKey', v.PLEX_TYPE_ARTIST)),
+}
 
 
 class FullSync(common.LibrarySyncMixin, bg.KillableThread):
@@ -44,8 +53,15 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
         # DB (including playstates and user ratings). Decides whether Kodi's views and widgets
         # need to be reloaded at the end
         self.changed = False
-        # ratingKeys whose playstate this sync already handled (watched pass)
-        self._playstates_seen = set()
+        # {plex_type: set of ratingKeys} whose playstate this sync handled.
+        # Lets the pass for every item skip what the watched pass did. After
+        # that pass, every item on the PMS is in here: the others are deleted
+        self._playstates_seen = {}
+        # {plex_type: set of ratingKeys} of the parents (e.g. TV show and
+        # season) of the items in _playstates_seen. The PMS might list an
+        # item only after the listing of the parents, and adding the item
+        # also adds the parents to the Plex DB: these are not deleted either
+        self._parents_seen = {}
         self._last_progress = None
         self.repair = repair
         self.callback = callback
@@ -84,16 +100,6 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
         if app.APP.is_playing_video:
             self.dialog.close()
             self.dialog = None
-
-    @staticmethod
-    def copy_plex_db():
-        """
-        Takes the current plex.db file and copies it to plex-copy.db
-        This will allow us to have "concurrent" connections during adding/
-        updating items, increasing sync speed tremendously.
-        Using the same DB with e.g. WAL mode did not really work out...
-        """
-        path_ops.copyfile(v.DB_PLEX_PATH, v.DB_PLEX_COPY_PATH)
 
     @utils.log_time
     def process_new_and_changed_items(self, section_queue, processing_queue):
@@ -141,50 +147,76 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
         # Lazily created so partially constructed instances (tests) work
         seen = self.__dict__.get('_playstates_seen')
         if seen is None:
-            seen = self.__dict__['_playstates_seen'] = set()
+            seen = self.__dict__['_playstates_seen'] = {}
         return seen
+
+    @property
+    def _seen_parents(self):
+        # Lazily created so partially constructed instances (tests) work
+        return self.__dict__.setdefault('_parents_seen', {})
+
+    def _next_playstate_batch(self, section):
+        """
+        Downloads the next PLAYSTATE_BATCH_SIZE items of section from the PMS,
+        without holding any DB lock. Returns (items, finished)
+        """
+        batch = []
+        try:
+            for xml in section.iterator:
+                batch.append(xml)
+                if len(batch) == PLAYSTATE_BATCH_SIZE:
+                    return batch, False
+        except RuntimeError:
+            LOG.error('Could not entirely process section %s', section)
+            self.successful = False
+        return batch, True
 
     def playstate_per_section(self, section, skip_seen=False):
         LOG.debug('Processing %s playstates for library section %s',
                   section.number_of_items, section)
-        try:
-            # section.iterator resumes where it left off. Leave the DB context
-            # (commit and release the Plex and Kodi DB locks) after every
-            # batch instead of holding the locks for the entire section
-            finished = False
-            while not finished:
-                finished = True
-                with section.context(self.current_time) as context:
-                    for xml in section.iterator:
-                        section.count += 1
-                        if skip_seen and int(xml.attrib['ratingKey']) in self._seen_playstates:
-                            # Already handled by the fast "watched" pass in
-                            # this same sync; only stamp last_sync below so
-                            # the item is not mistaken for deleted
-                            pass
-                        elif not context.update_userdata(xml, section.plex_type):
-                            # Somehow did not sync this item yet
-                            self.changed = True
-                            context.add_update(xml,
-                                               section_name=section.name,
-                                               section_id=section.section_id)
-                        elif getattr(context, 'userdata_changed', True):
-                            # A playstate or user rating in the Kodi DB changed
-                            self.changed = True
-                        context.plexdb.update_last_sync(
-                            int(xml.attrib['ratingKey']),
-                            section.plex_type,
-                            self.current_time)
-                        self._seen_playstates.add(int(xml.attrib['ratingKey']))
-                        self.update_progressbar(section, '', section.count - 1)
-                        if section.count % PLAYSTATE_BATCH_SIZE == 0:
-                            finished = False
-                            break
-                if not finished:
-                    self.sleep(DB_LOCK_YIELD_SECONDS)
-        except RuntimeError:
-            LOG.error('Could not entirely process section %s', section)
-            self.successful = False
+        seen = self._seen_playstates.setdefault(section.plex_type, set())
+        parents = [(attribute, self._seen_parents.setdefault(plex_type, set()))
+                   for attribute, plex_type
+                   in PARENT_KEYS.get(section.plex_type, ())]
+        finished = False
+        while not finished and not self.should_cancel():
+            # Download first: the Plex and Kodi DB locks are only held to
+            # write a batch, then committed and released
+            batch, finished = self._next_playstate_batch(section)
+            if not batch:
+                break
+            with section.context(self.current_time) as context:
+                if section.plex_type == v.PLEX_TYPE_EPISODE:
+                    # Episodes not sharing their Kodi file need no lookup of
+                    # the others, see playstate.merged()
+                    context.shared_file_ids = context.plexdb.shared_file_ids()
+                for xml in batch:
+                    section.count += 1
+                    plex_id = int(xml.attrib['ratingKey'])
+                    if skip_seen and plex_id in seen:
+                        # Already handled by the fast "watched" pass in
+                        # this same sync
+                        pass
+                    elif not context.update_userdata(xml, section.plex_type):
+                        # Somehow did not sync this item yet
+                        self.changed = True
+                        # The new item might share a Kodi file with another
+                        # item of this batch: look the files up from now on
+                        context.shared_file_ids = None
+                        context.add_update(xml,
+                                           section_name=section.name,
+                                           section_id=section.section_id)
+                    elif getattr(context, 'userdata_changed', True):
+                        # A playstate or user rating in the Kodi DB changed
+                        self.changed = True
+                    seen.add(plex_id)
+                    for attribute, parent_ids in parents:
+                        parent_id = xml.get(attribute)
+                        if parent_id:
+                            parent_ids.add(int(parent_id))
+                    self.update_progressbar(section, '', section.count - 1)
+            if not finished:
+                self.sleep(DB_LOCK_YIELD_SECONDS)
 
     def threaded_get_generators(self, kinds, section_queue, items):
         """
@@ -261,9 +293,9 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
                 (v.PLEX_TYPE_ALBUM, v.PLEX_TYPE_ARTIST),
             ])
 
-        # Episodes sharing a Kodi file: get their Plex playstates before DB
-        # locks are taken
-        playstate.prefetch_all_shared()
+        # Episodes sharing a Kodi file: get their current Plex playstates
+        # before DB locks are taken. The later passes reuse them
+        playstate.prefetch_all_shared(max_age=0)
 
         # ADD NEW ITEMS
         # We need to enforce syncing e.g. show before season before episode
@@ -353,26 +385,32 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
                 (v.PLEX_TYPE_SONG, itemtypes.Song)
             ])
         for plex_type, context in kinds:
+            # Every item on the PMS was seen by the pass for every item
+            seen = (self._seen_playstates.get(plex_type, set()) |
+                    self._seen_parents.get(plex_type, set()))
             deleted = 0
             self.update_deletion_progress(plex_type, deleted)
-            # Delete movies that are not on Plex anymore
-            while True:
+            stale = None
+            while stale is None or stale:
                 with context(self.current_time) as ctx:
-                    plex_ids = list(
-                        ctx.plexdb.plex_id_by_last_sync(plex_type,
-                                                        self.current_time,
-                                                        DELETION_BATCH_SIZE))
-                    for plex_id in plex_ids:
+                    if stale is None:
+                        stale = [plex_id for plex_id
+                                 in ctx.plexdb.plex_ids(plex_type)
+                                 if plex_id not in seen]
+                    batch = stale[:DELETION_BATCH_SIZE]
+                    del stale[:DELETION_BATCH_SIZE]
+                    for plex_id in batch:
                         if self.should_cancel():
                             return
-                        # Only items still in the Plex DB are returned
+                        if not ctx.plexdb.is_recorded(plex_id, plex_type):
+                            # Removed meanwhile, e.g. with its TV show
+                            continue
                         self.changed = True
                         ctx.remove(plex_id, plex_type)
                         deleted += 1
                         self.update_deletion_progress(plex_type, deleted)
-                if len(plex_ids) < DELETION_BATCH_SIZE:
-                    break
-                self.sleep(DB_LOCK_YIELD_SECONDS)
+                if stale:
+                    self.sleep(DB_LOCK_YIELD_SECONDS)
         LOG.debug('Done looking for items to delete')
         return True
 
@@ -405,7 +443,6 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
             if self.should_cancel() or not sections.sync_from_pms(
                     self, on_change=self.mark_changed):
                 return
-            self.copy_plex_db()
             finished = self.full_library_sync() is True
         finally:
             if self.needs_library_refresh(finished):

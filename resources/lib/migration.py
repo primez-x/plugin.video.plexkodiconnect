@@ -37,4 +37,16 @@ def check_migration():
         sections.delete_videonode_files()
         utils.reboot_kodi()
 
+    if not utils.compare_version(last_migration, '4.0.3'):
+        LOG.info('Migrating to version 4.0.3')
+        # Full syncs no longer copy plex.db to plex-copy.db
+        from . import path_ops
+        for suffix in ('', '-wal', '-shm'):
+            path = path_ops.translate_path(
+                'special://database/plex-copy.db%s' % suffix)
+            try:
+                path_ops.remove(path)
+            except OSError:
+                pass
+
     utils.settings('last_migrated_PKC_version', value=v.ADDON_VERSION)

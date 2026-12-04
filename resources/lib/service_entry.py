@@ -118,6 +118,31 @@ class Service(object):
             # the Plex forum."
             utils.messageDialog(utils.lang(29999), utils.lang(39403))
             return
+        # Read the startup settings from one settings.xml load
+        with utils.settings_batch():
+            self._log_and_reset_startup_state()
+
+        self.startup_completed = False
+        self.server_has_been_online = True
+        self.welcome_msg = True
+        self.connection_check_counter = 0
+        self.setup = None
+        self.pms_ws = None
+        self.alexa_ws = None
+        # Flags for other threads
+        self.connection_check_running = False
+        self.auth_running = False
+        self.discover_refresh_threader = None
+        self.next_discover_refresh_fallback = 0.0
+        self.last_discover_refresh_wake = -1.0
+        self.discover_maintenance_threader = None
+        self.next_discover_maintenance_fallback = 0.0
+        self.next_watchlist_warm = 0.0
+        self.artwork_normalized_server = None
+        self._init_done = True
+
+    @staticmethod
+    def _log_and_reset_startup_state():
         # Opt-in listing timing log for widget processes
         listing_timer.sync_window_property()
         # Initial logging
@@ -171,25 +196,6 @@ class Service(object):
         )
 
         clientinfo.getDeviceId()
-
-        self.startup_completed = False
-        self.server_has_been_online = True
-        self.welcome_msg = True
-        self.connection_check_counter = 0
-        self.setup = None
-        self.pms_ws = None
-        self.alexa_ws = None
-        # Flags for other threads
-        self.connection_check_running = False
-        self.auth_running = False
-        self.discover_refresh_threader = None
-        self.next_discover_refresh_fallback = 0.0
-        self.last_discover_refresh_wake = -1.0
-        self.discover_maintenance_threader = None
-        self.next_discover_maintenance_fallback = 0.0
-        self.next_watchlist_warm = 0.0
-        self.artwork_normalized_server = None
-        self._init_done = True
 
     def should_cancel(self):
         if self.profile != utils.window("plex_kodi_profilepath"):
@@ -939,6 +945,7 @@ class Service(object):
 
         # Main PKC program loop
         while not self.should_cancel():
+            app.APP.monitor.run_due_tasks()
 
             # Check for PKC commands from other Python instances
             plex_command = utils.window("plexkodiconnect.command")

@@ -122,14 +122,20 @@ class UpdateUserdataChangeTests(unittest.TestCase):
         self.playstate.clear()
 
     def pms(self, answer):
-        """Sets the PMS answer: answer(plex_id) -> xml; returns request log"""
+        """
+        Sets the PMS answer: answer(plex_id) -> xml; returns the log of the
+        requested plex_ids
+        """
         requests = []
 
-        def get_metadata(plex_id):
-            requests.append(plex_id)
-            return answer(plex_id)
+        def playstate_metadata(plex_ids):
+            xml = []
+            for plex_id in plex_ids:
+                requests.append(plex_id)
+                xml.extend(answer(plex_id) or [])
+            return xml
 
-        self.playstate.PF.GetPlexMetadata = get_metadata
+        self.playstate.PF.playstate_metadata = playstate_metadata
         return requests
 
     def item(self, module, cls, db_item, playstates, ratings=None,
@@ -346,6 +352,89 @@ class UpdateUserdataChangeTests(unittest.TestCase):
                                  '2026-10-03 12:00:00', 5)
         self.assertEqual(episode.kodidb.playstates[7],
                          (0, 8178, 2, '2026-10-03 12:00:00'))
+
+    def pin_clock(self):
+        clock = patch.object(self.playstate, 'monotonic', lambda: 100.0)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def full_sync_passes(self, start, plex, passes):
+        """
+        Full sync of the episodes 5 and 6 sharing Kodi file 7: the playstates
+        are prefetched from start {plex_id: xml} at the beginning of the sync,
+        then each pass in passes (plex_ids, in order) sees the current Plex
+        playstates plex {plex_id: xml}. Returns Kodi's end state of file 7
+        """
+        self.pin_clock()
+        self.pms(lambda plex_id: [dict(start[plex_id], plex_id=plex_id)])
+        self.playstate.fetch_states([5, 6], 0)
+        playstates = {7: self.playstate.merge_playstates({
+            plex_id: (start[plex_id]['resume'], 8178,
+                      start[plex_id]['viewcount'],
+                      start[plex_id]['lastplayed'])
+            for plex_id in (5, 6)})}
+        for plex_ids in passes:
+            # A later pass reuses the playstates fetched at the start
+            self.pms(lambda plex_id: self.fail('Playstate fetched again'))
+            self.playstate.fetch_states([5, 6])
+            for plex_id in plex_ids:
+                episode = self.item(
+                    'tvshows', 'Episode',
+                    {'kodi_fileid': 7, 'kodi_fileid_2': None,
+                     'kodi_id': plex_id, 'kodi_type': 'episode'},
+                    playstates, file_episodes={7: [5, 6]})
+                episode.kodidb.playstates = playstates
+                self.assertTrue(episode.update_userdata(
+                    dict(plex[plex_id], plex_id=plex_id), 'episode'))
+        return playstates[7]
+
+    def test_full_sync_keeps_an_episode_watched_since_the_sync_started(self):
+        # Episode 5 is watched on another device just after the sync fetched
+        # the playstates. The pass for recently watched items writes 5, the
+        # pass for every item then skips 5 and writes 6
+        state = self.full_sync_passes(
+            start={5: self.UNWATCHED, 6: self.UNWATCHED},
+            plex={5: self.WATCHED, 6: self.UNWATCHED},
+            passes=([5], [6]))
+        self.assertEqual(state, (0.0, 8178, 1, '2026-10-01 12:00:00'))
+
+    def test_full_sync_keeps_an_episode_unwatched_since_the_sync_started(self):
+        # Episode 5 is marked unwatched just after the sync fetched the
+        # playstates
+        state = self.full_sync_passes(
+            start={5: self.WATCHED, 6: self.UNWATCHED},
+            plex={5: self.UNWATCHED, 6: self.UNWATCHED},
+            passes=([5, 6],))
+        self.assertEqual(state, (0.0, 8178, 0, None))
+
+    def test_added_episode_playstate_is_merged_into_later_writes(self):
+        # Episode 6 is added with Plex' playstate while the cached playstate
+        # of 6 is outdated: writing 5 afterwards must use the new one
+        self.pin_clock()
+        self.pms(lambda plex_id: [dict(self.UNWATCHED, plex_id=plex_id)])
+        self.playstate.fetch_states([5, 6], 0)
+        playstates = {}
+        episode = self.item('tvshows', 'Episode', {}, playstates,
+                            file_episodes={7: [5, 6]})
+        episode.kodidb.playstates = playstates
+        episode.set_playstate(FakeAPI(dict(self.WATCHED, plex_id=6)), 7, None)
+        episode = self.item(
+            'tvshows', 'Episode',
+            {'kodi_fileid': 7, 'kodi_fileid_2': None, 'kodi_id': 1,
+             'kodi_type': 'episode'},
+            playstates, file_episodes={7: [5, 6]})
+        episode.kodidb.playstates = playstates
+        self.assertTrue(episode.update_userdata(
+            dict(self.UNWATCHED, plex_id=5), 'episode'))
+        self.assertEqual(playstates[7], (0.0, 8178, 1, '2026-10-01 12:00:00'))
+
+    def test_playstate_fetched_this_instant_is_fetched_again_for_max_age_0(self):
+        self.pin_clock()
+        requests = self.pms(lambda plex_id: [dict(self.WATCHED,
+                                                  plex_id=plex_id)])
+        self.playstate.fetch_states([6], 0)
+        self.playstate.fetch_states([6], 0)
+        self.assertEqual(requests, [6, 6])
 
     def test_song_playcount_change_is_a_change(self):
         db_item = {'kodi_id': 3, 'kodi_type': 'song'}

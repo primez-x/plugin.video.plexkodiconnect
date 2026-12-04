@@ -4,6 +4,7 @@ from time import perf_counter
 STARTED_AT = perf_counter()
 
 import logging  # noqa: E402
+from contextlib import nullcontext  # noqa: E402
 from sys import argv  # noqa: E402
 from urllib.parse import parse_qsl, urlencode  # noqa: E402
 
@@ -203,74 +204,81 @@ def triage(mode, params, path, arguments, itemid):
     from resources.lib import entrypoint
 
     listing_timer.mark("import")
-    # Listings: we list ListItems and need to tell Kodi when we're done
+    # Listings: we list ListItems and need to tell Kodi when we're done.
+    # Read all settings of a listing from one settings.xml load, unless
+    # it waits for the user to enter a search
+    if mode == "search" or params.get("prompt"):
+        settings = nullcontext()
+    else:
+        settings = utils.settings_batch()
     try:
-        if mode == "browseplex":
-            entrypoint.browse_plex(
-                key=params.get("key"),
-                plex_type=params.get("plex_type"),
-                section_id=params.get("section_id"),
-                synched=params.get("synched") != "false",
-                prompt=params.get("prompt"),
-                query=params.get("query"),
-            )
-        elif mode == "show_section":
-            entrypoint.show_section(params.get("section_index"))
-        elif mode == "watchlater":
-            entrypoint.watchlater()
-        elif mode == "watchlist":
-            entrypoint.watchlist(section_id=params.get("section_id"))
-        elif mode == "discover_hubs":
-            entrypoint.discover_hubs()
-        elif mode == "discover_hub":
-            entrypoint.discover_hub(params.get("hub_id"))
-        elif mode == "discover_reviews":
-            entrypoint.discover_reviews(params)
-        elif mode == "discover_lists":
-            entrypoint.discover_lists(params.get("after"))
-        elif mode == "discover_list":
-            entrypoint.discover_list(params.get("slug"), params.get("username"), params.get("after"))
-        elif mode == "channels":
-            entrypoint.browse_plex(key="/channels/all")
-        elif mode == "search":
-            # "Search"
-            entrypoint.browse_plex(
-                key="/hubs/search",
-                args={"includeCollections": 1, "includeExternalMedia": 1},
-                prompt=utils.lang(137),
-                query=params.get("query"),
-            )
-        elif mode == "route_to_extras":
-            # Hack so we can store this path in the Kodi DB
-            handle = "plugin://%s?mode=extras&plex_id=%s" % (
-                v.ADDON_ID,
-                params.get("plex_id"),
-            )
-            xbmc.executebuiltin('ActivateWindow(videos,"%s",return)' % handle)
+        with settings:
+            if mode == "browseplex":
+                entrypoint.browse_plex(
+                    key=params.get("key"),
+                    plex_type=params.get("plex_type"),
+                    section_id=params.get("section_id"),
+                    synched=params.get("synched") != "false",
+                    prompt=params.get("prompt"),
+                    query=params.get("query"),
+                )
+            elif mode == "show_section":
+                entrypoint.show_section(params.get("section_index"))
+            elif mode == "watchlater":
+                entrypoint.watchlater()
+            elif mode == "watchlist":
+                entrypoint.watchlist(section_id=params.get("section_id"))
+            elif mode == "discover_hubs":
+                entrypoint.discover_hubs()
+            elif mode == "discover_hub":
+                entrypoint.discover_hub(params.get("hub_id"))
+            elif mode == "discover_reviews":
+                entrypoint.discover_reviews(params)
+            elif mode == "discover_lists":
+                entrypoint.discover_lists(params.get("after"))
+            elif mode == "discover_list":
+                entrypoint.discover_list(params.get("slug"), params.get("username"), params.get("after"))
+            elif mode == "channels":
+                entrypoint.browse_plex(key="/channels/all")
+            elif mode == "search":
+                # "Search"
+                entrypoint.browse_plex(
+                    key="/hubs/search",
+                    args={"includeCollections": 1, "includeExternalMedia": 1},
+                    prompt=utils.lang(137),
+                    query=params.get("query"),
+                )
+            elif mode == "route_to_extras":
+                # Hack so we can store this path in the Kodi DB
+                handle = "plugin://%s?mode=extras&plex_id=%s" % (
+                    v.ADDON_ID,
+                    params.get("plex_id"),
+                )
+                xbmc.executebuiltin('ActivateWindow(videos,"%s",return)' % handle)
 
-        elif mode == "extras":
-            entrypoint.extras(plex_id=params.get("plex_id"))
-        # Called by e.g. 3rd party plugin video extras
-        elif "/Extras" in path or "/VideoFiles" in path or "/Extras" in arguments:
-            plexId = itemid or None
-            entrypoint.get_video_files(plexId, params)
-        elif mode == "playlists":
-            entrypoint.playlists(params.get("content_type"))
-        elif mode == "hub":
-            entrypoint.hub(params.get("content_type"))
-        elif mode == "select-libraries":
-            LOG.info("User requested to select Plex libraries")
-            transfer.plex_command("select-libraries")
-        elif mode == "refreshplaylist":
-            LOG.info("User requested to refresh Kodi playlists and nodes")
-            transfer.plex_command("refreshplaylist")
-        elif "/extrafanart" in path:
-            plexpath = arguments[1:]
-            plexid = itemid
-            entrypoint.extra_fanart(plexid, plexpath)
-            entrypoint.get_video_files(plexid, plexpath)
-        else:
-            entrypoint.show_main_menu(content_type=params.get("content_type"))
+            elif mode == "extras":
+                entrypoint.extras(plex_id=params.get("plex_id"))
+            # Called by e.g. 3rd party plugin video extras
+            elif "/Extras" in path or "/VideoFiles" in path or "/Extras" in arguments:
+                plexId = itemid or None
+                entrypoint.get_video_files(plexId, params)
+            elif mode == "playlists":
+                entrypoint.playlists(params.get("content_type"))
+            elif mode == "hub":
+                entrypoint.hub(params.get("content_type"))
+            elif mode == "select-libraries":
+                LOG.info("User requested to select Plex libraries")
+                transfer.plex_command("select-libraries")
+            elif mode == "refreshplaylist":
+                LOG.info("User requested to refresh Kodi playlists and nodes")
+                transfer.plex_command("refreshplaylist")
+            elif "/extrafanart" in path:
+                plexpath = arguments[1:]
+                plexid = itemid
+                entrypoint.extra_fanart(plexid, plexpath)
+                entrypoint.get_video_files(plexid, plexpath)
+            else:
+                entrypoint.show_main_menu(content_type=params.get("content_type"))
     except entrypoint.ListingException:
         # Tell Kodi listing is done and we failed
         xbmcplugin.endOfDirectory(int(argv[1]), False)

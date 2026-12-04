@@ -2,6 +2,12 @@
 # -*- coding: utf-8 -*-
 from .. import variables as v
 
+# The columns entry_to_movie() reads, in this order. Never SELECT * from the
+# movie table: the migration to PKC 3.0.4 added trailer_synced after last_sync
+MOVIE_COLUMNS = ('plex_id, plex_guid, checksum, section_id, kodi_id, '
+                 'kodi_fileid, kodi_pathid, fanart_synced, trailer_synced, '
+                 'last_sync')
+
 
 class Movies(object):
     def add_movie(self, plex_id, plex_guid, checksum, section_id, kodi_id, kodi_fileid,
@@ -47,11 +53,13 @@ class Movies(object):
             kodi_fileid INTEGER,
             kodi_pathid INTEGER,
             fanart_synced INTEGER,
+            trailer_synced BOOLEAN,
             last_sync INTEGER
         """
         if plex_id is None:
             return
-        self.cursor.execute('SELECT * FROM movie WHERE plex_id = ? LIMIT 1',
+        self.cursor.execute('SELECT %s FROM movie WHERE plex_id = ? LIMIT 1'
+                            % MOVIE_COLUMNS,
                             (plex_id, ))
         return self.entry_to_movie(self.cursor.fetchone())
 
@@ -67,11 +75,13 @@ class Movies(object):
             kodi_fileid INTEGER,
             kodi_pathid INTEGER,
             fanart_synced INTEGER,
+            trailer_synced BOOLEAN,
             last_sync INTEGER
         """
         if plex_guid is None:
             return list()
-        self.cursor.execute('SELECT * FROM movie WHERE plex_guid = ?',
+        self.cursor.execute('SELECT %s FROM movie WHERE plex_guid = ?'
+                            % MOVIE_COLUMNS,
                             (plex_guid, ))
         return list(self.entry_to_movie(x) for x in self.cursor.fetchall())
 
@@ -90,5 +100,6 @@ class Movies(object):
             'kodi_fileid': entry[5],
             'kodi_pathid': entry[6],
             'fanart_synced': entry[7],
-            'last_sync': entry[8]
+            'trailer_synced': entry[8],
+            'last_sync': entry[9]
         }

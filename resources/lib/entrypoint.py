@@ -419,13 +419,21 @@ def _download_provider_xmls(url, allowed_redirect_hosts):
     return xmls
 
 
-def _provider_xmls(url, allowed_redirect_hosts, cache_kind=None, item_key=None):
-    """Serve cached Discover XML first, then refresh stale snapshots in PKC."""
+def _provider_xmls(url, allowed_redirect_hosts, cache_kind=None, item_key=None,
+                   cached=None):
+    """Serve cached Discover XML first, then refresh stale snapshots in PKC.
+
+    cached: (account_hash, freshness, xmls) if the caller already read the
+    cache for url
+    """
     account_hash = discover_cache.active_account_hash()
     if cache_kind:
-        freshness, cached_xmls = discover_cache.read_xml(
-            url, cache_kind, item_key=item_key
-        )
+        if cached is not None and cached[0] == account_hash:
+            freshness, cached_xmls = cached[1:]
+        else:
+            freshness, cached_xmls = discover_cache.read_xml(
+                url, cache_kind, item_key=item_key
+            )
         if cached_xmls is not None:
             if freshness == discover_cache.CACHE_STALE:
                 discover_cache.enqueue_refresh(url, cache_kind)
@@ -508,6 +516,9 @@ def _wait_for_auth():
             LOG.error("Aborting view, we were not authenticated for PMS")
             raise ListingException
         xbmc.sleep(100)
+    if counter:
+        # The PKC service wrote settings while signing in
+        utils.refresh_settings_batch()
 
 
 def directory_item(label, path, folder=True):
@@ -1157,7 +1168,9 @@ def discover_hubs():
     url = "https://discover.provider.plex.tv/hubs/sections/home?includeMetadata=1"
     # Try the cache first. A cache hit avoids ~850 ms of _wait_for_auth()
     # busy-waiting for the service to authenticate on every cold plugin spawn.
-    cached_xmls = discover_cache.read_xml(url, "catalog")[1]
+    cached = (discover_cache.active_account_hash(),) + tuple(
+        discover_cache.read_xml(url, "catalog"))
+    cached_xmls = cached[2]
     listing_timer.mark("cache")
     if cached_xmls is None:
         _wait_for_auth()
@@ -1181,6 +1194,7 @@ def discover_hubs():
         url,
         (plex_discover.DISCOVER_PROVIDER_HOST,),
         "catalog",
+        cached=cached,
     )
     listing_timer.mark("fetch")
     if not xmls:
@@ -1228,7 +1242,9 @@ def discover_hub(hub_id):
     Listing for a specific Plex Discover hub (if signed in to plex.tv)
     """
     url = _discover_hub_url(hub_id)
-    cached_xmls = discover_cache.read_xml(url, "hub")[1]
+    cached = (discover_cache.active_account_hash(),) + tuple(
+        discover_cache.read_xml(url, "hub"))
+    cached_xmls = cached[2]
     listing_timer.mark("cache")
     if cached_xmls is None:
         _wait_for_auth()
@@ -1247,6 +1263,7 @@ def discover_hub(hub_id):
         url,
         (plex_discover.DISCOVER_PROVIDER_HOST,),
         "hub",
+        cached=cached,
     )
     listing_timer.mark("fetch")
     if not xmls:

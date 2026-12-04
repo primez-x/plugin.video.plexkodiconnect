@@ -200,9 +200,9 @@ class PlaybackTests(unittest.TestCase):
 
         playback.PlexDB = shared.PlexDB = FakePlexDB
         playback.KodiVideoDB = FakeKodiVideoDB
-        shared.PF.GetPlexMetadata = lambda plex_id: [plex_id]
+        shared.PF.playstate_metadata = lambda plex_ids: list(plex_ids)
         shared.API = lambda plex_id: SimpleNamespace(
-            resume_point=lambda: 0.0, runtime=lambda: 8178,
+            plex_id=plex_id, resume_point=lambda: 0.0, runtime=lambda: 8178,
             viewcount=lambda: 3, lastplayed=lambda: '2026-10-01 12:00:00')
         api = SimpleNamespace(
             resume_point=lambda: 5653.428,

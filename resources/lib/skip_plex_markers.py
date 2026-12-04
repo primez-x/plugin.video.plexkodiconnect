@@ -40,8 +40,9 @@ _RUNTIME = {
 
 
 def _safe_setting(key, default=''):
+    # Read in the service only: cached until the PKC settings change
     try:
-        return utils.settings(key)
+        return utils.cached_setting(key)
     except Exception:
         return default
 
@@ -140,19 +141,30 @@ def _clear_marker_properties(force=False):
     _set_marker_properties(skip_marker_state.clear_properties(), force=force)
 
 
+def reset_schedule():
+    """
+    Invalidate marker scheduling after a seek, pause or resume. Keeps the
+    skip marker settings: they did not change
+    """
+    _RUNTIME['next_check_at'] = 0.0
+    _RUNTIME['last_result'] = False
+    _RUNTIME['countdown_visible'] = False
+    _RUNTIME['marker_signature'] = None
+    _RUNTIME['prepared_markers'] = None
+    _RUNTIME['credit_popup_suppressed'] = None
+
+
 def reset_runtime(clear_properties=False):
-    """Invalidate marker scheduling after a playback or settings transition."""
+    """
+    Invalidate marker scheduling and the skip marker settings after a
+    playback or settings transition
+    """
     if clear_properties:
         clear_properties_map = skip_marker_state.clear_properties()
         _set_marker_properties(clear_properties_map, force=True)
         _RUNTIME['published_properties'] = dict(clear_properties_map)
-    _RUNTIME['next_check_at'] = 0.0
-    _RUNTIME['last_result'] = False
-    _RUNTIME['countdown_visible'] = False
+    reset_schedule()
     _RUNTIME['settings'] = None
-    _RUNTIME['marker_signature'] = None
-    _RUNTIME['prepared_markers'] = None
-    _RUNTIME['credit_popup_suppressed'] = None
 
 
 def _marker_start_offset():
@@ -367,7 +379,7 @@ def skip_active_marker():
         app.APP.skip_markers_dialog.close()
         app.APP.skip_markers_dialog = None
     _clear_marker_properties()
-    reset_runtime()
+    reset_schedule()
     return True
 
 

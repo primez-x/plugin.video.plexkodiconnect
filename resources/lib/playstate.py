@@ -26,8 +26,10 @@ from . import plex_functions as PF, variables as v
 LOG = getLogger('PLEX.playstate')
 
 # Seconds a fetched playstate is reused, e.g. for the frequent progress
-# messages of a playing session
+# messages of a playing session or the later passes of a full sync
 CACHE_SECONDS = 60
+# Plex items per PMS request
+FETCH_BATCH_SIZE = 50
 
 _STATES = {}  # {plex_id: (monotonic fetch time, playstate)}
 _LOCK = Lock()
@@ -60,25 +62,35 @@ def fetch_states(plex_ids, max_age=CACHE_SECONDS):
     were fetched less than max_age seconds ago. Returns False if some of them
     could not be fetched. Do not call this while holding DB locks
     """
+    now = monotonic()
+    with _LOCK:
+        wanted = [plex_id for plex_id in dict.fromkeys(plex_ids)
+                  if plex_id not in _STATES or max_age <= 0 or
+                  now - _STATES[plex_id][0] >= max_age]
     success = True
-    for plex_id in plex_ids:
+    for start in range(0, len(wanted), FETCH_BATCH_SIZE):
+        batch = wanted[start:start + FETCH_BATCH_SIZE]
+        xml = PF.playstate_metadata(batch)
+        fetched = {}
+        if xml not in (None, 401):
+            for child in xml:
+                api = API(child)
+                fetched[api.plex_id] = (api.resume_point(),
+                                        api.runtime(),
+                                        api.viewcount(),
+                                        api.lastplayed())
         with _LOCK:
-            cached = _STATES.get(plex_id)
-        if cached and monotonic() - cached[0] <= max_age:
-            continue
-        xml = PF.GetPlexMetadata(plex_id)
-        if xml in (None, 401) or not len(xml):
-            LOG.warning('Could not get the playstate of Plex item %s', plex_id)
-            with _LOCK:
-                _STATES.pop(plex_id, None)
+            for plex_id in batch:
+                if plex_id in fetched:
+                    _STATES[plex_id] = (monotonic(), fetched[plex_id])
+                else:
+                    # Never merge with an outdated playstate of this item
+                    _STATES.pop(plex_id, None)
+        missing = [x for x in batch if x not in fetched]
+        if missing:
+            LOG.warning('Could not get the playstate of Plex items %s',
+                        missing)
             success = False
-            continue
-        api = API(xml[0])
-        with _LOCK:
-            _STATES[plex_id] = (monotonic(), (api.resume_point(),
-                                              api.runtime(),
-                                              api.viewcount(),
-                                              api.lastplayed()))
     return success
 
 
@@ -98,37 +110,54 @@ def prefetch(plex_id, plex_type, file_ids, max_age=CACHE_SECONDS):
     fetch_states(siblings, max_age)
 
 
-def prefetch_all_shared():
+def prefetch_all_shared(max_age=CACHE_SECONDS):
     """
-    Fetches the current playstate of all episodes sharing a Kodi file, for a
-    full sync. Call it before taking any DB lock
+    Fetches the playstate of all episodes sharing a Kodi file, for a full
+    sync. A full sync passes max_age=0 once at its start; its later passes
+    reuse these playstates and only fetch episodes added since. Call it before
+    taking any DB lock
     """
     with PlexDB(lock=False) as plexdb:
         plex_ids = plexdb.shared_episode_ids()
-    fetch_states(plex_ids, 0)
+    fetch_states(plex_ids, max_age)
 
 
-def merged(plex_id, plex_type, file_id, playstate, plexdb=None):
+def merged(plex_id, plex_type, file_id, playstate, plexdb=None,
+           shared_file_ids=None, from_pms=False):
     """
     Returns the playstate to write to the Kodi file file_id, given the
     playstate of the Plex item plex_id. For a file shared by several episodes
     that is the merge of all of their playstates. Returns None if the playstate
     of one of them is unknown (not prefetched, or the PMS did not answer): the
     file must then be left alone rather than getting a state that misses what
-    was done with that episode. plexdb is optional, e.g. in a sync's context
+    was done with that episode. plexdb is optional, e.g. in a sync's context.
+
+    shared_file_ids: optional, current set of the Kodi file ids used by
+    several episodes (PlexDB.shared_file_ids()). Pass it only if file_id is
+    the kodi_fileid of plex_id: then a file not in the set is the episode's
+    own file and needs no DB lookup
+
+    from_pms: True if playstate is the current playstate of plex_id in a PMS
+    XML answer. The other episodes of the file are then merged with this
+    playstate instead of an older fetched one, e.g. in the later passes of a
+    full sync
     """
     if plex_type != v.PLEX_TYPE_EPISODE:
         return playstate
     plex_id = int(plex_id)
-    if plexdb is None:
+    if shared_file_ids is not None and file_id not in shared_file_ids:
+        siblings = ()
+    elif plexdb is None:
         with PlexDB(lock=False) as plexdb:
             siblings = plexdb.episode_ids_by_file(file_id)
     else:
         siblings = plexdb.episode_ids_by_file(file_id)
+    siblings = [sibling for sibling in siblings if sibling != plex_id]
+    if from_pms and siblings:
+        with _LOCK:
+            _STATES[plex_id] = (monotonic(), playstate)
     playstates = {plex_id: playstate}
     for sibling in siblings:
-        if sibling == plex_id:
-            continue
         with _LOCK:
             cached = _STATES.get(sibling)
         if cached is None:

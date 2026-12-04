@@ -72,14 +72,22 @@ def _begin_transaction(conn):
         pass
 
 
-def _initial_db_connection_setup(conn):
+# DB files this Python process already switched to WAL journal mode. The
+# mode is stored in the DB file, so once per file is enough
+_WAL_DB_PATHS = set()
+
+
+def _initial_db_connection_setup(conn, db_path):
     """
     Set-up DB e.g. for WAL journal mode, if that hasn't already been done
     before. Also start a transaction
     """
-    conn.execute('PRAGMA journal_mode = WAL;')
+    if db_path not in _WAL_DB_PATHS:
+        conn.execute('PRAGMA journal_mode = WAL;')
+        _WAL_DB_PATHS.add(db_path)
     conn.execute('PRAGMA cache_size = -8000;')
     conn.execute('PRAGMA synchronous = NORMAL;')
+    conn.execute('PRAGMA temp_store = MEMORY;')
     conn.execute('BEGIN')
 
 
@@ -90,8 +98,6 @@ def connect(media_type=None):
     """
     if media_type == "plex":
         db_path = v.DB_PLEX_PATH
-    elif media_type == 'plex-copy':
-        db_path = v.DB_PLEX_COPY_PATH
     elif media_type == "music":
         db_path = v.DB_MUSIC_PATH
     elif media_type == "texture":
@@ -105,7 +111,7 @@ def connect(media_type=None):
     timeout = DB_WRITE_ATTEMPTS_TIMEOUT
     while True:
         try:
-            _initial_db_connection_setup(conn)
+            _initial_db_connection_setup(conn, db_path)
         except sqlite3.OperationalError as err:
             if err.args[0] and 'database is locked' not in err.args[0]:
                 # Not an error we want to catch, so reraise it

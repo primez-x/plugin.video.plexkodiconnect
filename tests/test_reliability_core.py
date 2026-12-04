@@ -6,6 +6,7 @@ forever on a thread stuck in a blocking call.
 """
 import importlib
 import sys
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -103,6 +104,29 @@ class DownloadOfflineTests(unittest.TestCase):
         self.download()
         self.assertEqual(self.du.count_error, 0)
         self.assertTrue(self.conn.online)
+
+    def test_discover_session_is_reused_per_thread_only(self):
+        # requests.Session is not thread-safe: Starlight downloads with
+        # several threads at once
+        session = self.downloadutils._discover_session()
+        self.assertIs(self.downloadutils._discover_session(), session)
+        sessions = []
+        barrier = threading.Barrier(4)
+
+        def get_session():
+            # All threads ask at the same time
+            barrier.wait()
+            sessions.append(self.downloadutils._discover_session())
+            sessions.append(self.downloadutils._discover_session())
+        threads = [threading.Thread(target=get_session) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(sessions), 8)
+        for first, second in zip(sessions[::2], sessions[1::2]):
+            self.assertIs(first, second)
+        self.assertEqual(len({id(x) for x in sessions + [session]}), 5)
 
 
 class SuspendBoundTests(unittest.TestCase):

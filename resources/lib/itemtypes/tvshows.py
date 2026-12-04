@@ -11,9 +11,19 @@ LOG = getLogger('PLEX.tvshows')
 
 
 class TvShowMixin(object):
-    def merged_playstate(self, plex_id, kodi_fileid, playstate):
-        return playstate_module.merged(plex_id, v.PLEX_TYPE_EPISODE,
-                                       kodi_fileid, playstate, self.plexdb)
+    def merged_playstate(self, plex_id, kodi_fileid, playstate,
+                         own_file=False, from_pms=False):
+        """
+        own_file: True if kodi_fileid is the kodi_fileid of plex_id in the
+        Plex DB. Lets a full sync skip the DB lookup of the episodes sharing
+        the file, see shared_file_ids
+        from_pms: True if playstate comes from a PMS XML answer, see
+        playstate.merged()
+        """
+        return playstate_module.merged(
+            plex_id, v.PLEX_TYPE_EPISODE, kodi_fileid, playstate, self.plexdb,
+            shared_file_ids=self.shared_file_ids if own_file else None,
+            from_pms=from_pms)
 
     def update_userdata(self, xml_element, plex_type):
         """
@@ -40,9 +50,12 @@ class TvShowMixin(object):
             for file_id in (db_item['kodi_fileid'], db_item['kodi_fileid_2']):
                 if not file_id:
                     continue
-                playstate = self.merged_playstate(api.plex_id,
-                                                  file_id,
-                                                  own_playstate)
+                playstate = self.merged_playstate(
+                    api.plex_id,
+                    file_id,
+                    own_playstate,
+                    own_file=file_id == db_item['kodi_fileid'],
+                    from_pms=True)
                 if playstate is None:
                     continue
                 if self.kodidb.playstate_matches(file_id, *playstate):
@@ -64,7 +77,7 @@ class TvShowMixin(object):
             if not file_id:
                 continue
             playstate = self.merged_playstate(api.plex_id, file_id,
-                                              own_playstate)
+                                              own_playstate, from_pms=True)
             if playstate is not None:
                 self.kodidb.set_resume(file_id, *playstate)
 

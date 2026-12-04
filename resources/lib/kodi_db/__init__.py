@@ -133,12 +133,12 @@ def wipe_dbs(music=True):
         xbmc.executebuiltin('UpdateLibrary(music)')
 
 
-def create_kodi_db_indicees():
+def drop_redundant_kodi_db_indices():
     """
-    Index the "actors" because we got a TON - speed up SELECT and WHEN
+    Removes the copies of primary key indices older PKC versions created
     """
     with KodiVideoDB() as kodidb:
-        kodidb.create_kodi_db_indicees()
+        kodidb.drop_redundant_indices()
 
 
 KODIDB_FROM_PLEXTYPE = {

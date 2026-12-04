@@ -20,7 +20,8 @@ class WebsocketShutdownTests(unittest.TestCase):
             package.__dict__.pop(name, None)
         self.active = set()
         stubs = {
-            'utils': {'settings': lambda *args, **kwargs: 'true', 'lang': str},
+            'utils': {'settings': lambda *args, **kwargs: 'true',
+                      'cached_setting': lambda key: 'true', 'lang': str},
             'app': {
                 'APP': SimpleNamespace(stop_pkc=False,
                     register_thread=self.active.add, deregister_thread=self.active.discard),

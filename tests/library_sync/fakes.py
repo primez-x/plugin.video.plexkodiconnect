@@ -36,8 +36,7 @@ class FakeSection(object):
 
         class Context(object):
             def __init__(self):
-                self.plexdb = SimpleNamespace(
-                    update_last_sync=lambda *args: None)
+                self.plexdb = SimpleNamespace()
 
             def __enter__(self):
                 section.events.append('enter')

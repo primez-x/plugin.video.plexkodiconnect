@@ -32,6 +32,9 @@ class PlayState(object):
         'volume': 100,
         'muted': False,
         'playmethod': None,
+        # True if Kodi played the file of its library item itself, without
+        # PKC's add-on paths (plugin://)
+        'kodi_direct_path': False,
         'playcount': None,
         'external_player': False,  # bool - xbmc.Player().isExternalPlayer()
         'markers': [],

@@ -114,25 +114,25 @@ class PlayingTimelineThrottle(object):
         self.last_sent = None
 
 
-# While nothing is playing, re-read the Kodi playlists only this often
-# [seconds] unless KodiMonitor saw a playlist change (Playlist.OnAdd etc.)
-IDLE_PLAYLIST_POLL_INTERVAL = 5.0
+# Re-read the Kodi playlists only this often [seconds] unless KodiMonitor saw
+# a playlist change (Playlist.OnAdd etc.)
+PLAYLIST_POLL_INTERVAL = 5.0
 
 
-def playlist_poll_due(changed, idle, last_poll, now,
-                      idle_interval=IDLE_PLAYLIST_POLL_INTERVAL):
+def playlist_poll_due(changed, last_poll, now,
+                      interval=PLAYLIST_POLL_INTERVAL):
     """
     Whether the Companion PlaystateMgr should compare Kodi's playlists now.
 
     changed is the threading.Event KodiMonitor sets on playlist and player
-    notifications (None if unavailable). During playback the playlists are
-    compared on every tick as before; while idle only after a notification,
-    with a slow fallback in case one was missed. A set event is cleared here,
-    before the playlists are read, so a change during the read is not lost.
+    notifications (None if unavailable). The playlists are compared after a
+    notification, with a slow fallback in case one was missed. A set event is
+    cleared here, before the playlists are read, so a change during the read
+    is not lost.
     """
     if changed is not None and changed.is_set():
         changed.clear()
         return True
-    if not idle or changed is None or last_poll is None:
+    if changed is None or last_poll is None:
         return True
-    return now - last_poll >= idle_interval
+    return now - last_poll >= interval

@@ -117,14 +117,6 @@ def get_playlists():
     return ret
 
 
-def get_volume():
-    """
-    Returns the Kodi volume as an int between 0 (min) and 100 (max)
-    """
-    return JsonRPC('Application.GetProperties').execute(
-        {"properties": ['volume']})['result']['volume']
-
-
 def set_volume(volume):
     """
     Set's the volume (for Kodi overall, not only a player).
@@ -133,12 +125,13 @@ def set_volume(volume):
     return JsonRPC('Application.SetVolume').execute({"volume": volume})
 
 
-def get_muted():
+def get_volume_and_muted():
     """
-    Returns True if Kodi is muted, False otherwise
+    Returns {'volume': <int 0-100>, 'muted': <bool>} with one JSON-RPC call
     """
-    return JsonRPC('Application.GetProperties').execute(
-        {"properties": ['muted']})['result']['muted']
+    result = JsonRPC('Application.GetProperties').execute(
+        {"properties": ['volume', 'muted']})['result']
+    return {'volume': result['volume'], 'muted': result['muted']}
 
 
 def play():

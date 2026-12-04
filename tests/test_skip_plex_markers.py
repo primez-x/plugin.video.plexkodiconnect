@@ -112,6 +112,7 @@ def load_skip_plex_markers(progress, settings=None):
         properties[key] = value
 
     utils.settings = settings
+    utils.cached_setting = settings
     utils.setting_calls = setting_calls
     utils.property_writes = property_writes
     utils.setGlobalProperty = set_global_property
@@ -324,6 +325,31 @@ class SkipPlexMarkersTests(unittest.TestCase):
         skip_plex_markers.reset_runtime()
         skip_plex_markers.check()
         self.assertEqual(player.get_time_calls, 2)
+
+    def test_seek_reschedules_without_reading_the_settings_again(self):
+        skip_plex_markers, app, _ = load_skip_plex_markers(progress=5.0)
+        app.PLAYSTATE.active_players = {1}
+        app.PLAYSTATE.player_states = {
+            1: {
+                'markers': [(3600.0, 3645.0, 'intro', False)],
+                'markers_hidden': {},
+                'speed': 1,
+            },
+        }
+        utils = sys.modules['resources.lib.utils']
+        skip_plex_markers.check()
+        setting_reads = sum(utils.setting_calls.values())
+
+        for _ in range(5):
+            skip_plex_markers.reset_schedule()
+            skip_plex_markers.check()
+
+        self.assertEqual(app.APP.player.get_time_calls, 6)
+        self.assertEqual(sum(utils.setting_calls.values()), setting_reads)
+        # Changed settings are read again
+        skip_plex_markers.reset_runtime()
+        skip_plex_markers.check()
+        self.assertGreater(sum(utils.setting_calls.values()), setting_reads)
 
     def test_skip_active_marker_seeks_to_published_marker_end(self):
         skip_plex_markers, app, properties = load_skip_plex_markers(progress=15.0)

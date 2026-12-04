@@ -124,31 +124,27 @@ class PlayingTimelineThrottleTests(unittest.TestCase):
 
 
 class PlaylistPollTests(unittest.TestCase):
-    def test_playback_polls_every_tick(self):
-        changed = Event()
-        self.assertTrue(timeline_policy.playlist_poll_due(
-            changed, idle=False, last_poll=99.5, now=100.0))
-
-    def test_idle_polls_only_after_a_change_or_the_slow_fallback(self):
+    def test_polls_only_after_a_change_or_the_slow_fallback(self):
+        # Idle or playing: KodiMonitor signals every playlist change
         changed = Event()
         self.assertFalse(timeline_policy.playlist_poll_due(
-            changed, idle=True, last_poll=99.0, now=100.0))
+            changed, last_poll=99.0, now=100.0))
         changed.set()
         self.assertTrue(timeline_policy.playlist_poll_due(
-            changed, idle=True, last_poll=99.0, now=100.0))
+            changed, last_poll=99.0, now=100.0))
         # Consumed before reading the playlists
         self.assertFalse(changed.is_set())
         self.assertFalse(timeline_policy.playlist_poll_due(
-            changed, idle=True, last_poll=99.0, now=103.0))
+            changed, last_poll=99.0, now=103.0))
         self.assertTrue(timeline_policy.playlist_poll_due(
-            changed, idle=True, last_poll=99.0,
-            now=99.0 + timeline_policy.IDLE_PLAYLIST_POLL_INTERVAL))
+            changed, last_poll=99.0,
+            now=99.0 + timeline_policy.PLAYLIST_POLL_INTERVAL))
 
     def test_first_poll_and_missing_signal_fall_back_to_polling(self):
         self.assertTrue(timeline_policy.playlist_poll_due(
-            Event(), idle=True, last_poll=None, now=100.0))
+            Event(), last_poll=None, now=100.0))
         self.assertTrue(timeline_policy.playlist_poll_due(
-            None, idle=True, last_poll=99.9, now=100.0))
+            None, last_poll=99.9, now=100.0))
 
 
 if __name__ == '__main__':

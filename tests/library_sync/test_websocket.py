@@ -101,6 +101,7 @@ class WebsocketPlaystateSessionTests(unittest.TestCase):
             'resources.lib.artwork': {},
             'resources.lib.utils': {
                 'settings': lambda key: self.settings.get(key, ''),
+                'cached_setting': lambda key: self.settings.get(key, ''),
                 'cast': cast},
             'resources.lib.timing': {'unix_timestamp': lambda: 0},
             'resources.lib.playstate': {
@@ -142,6 +143,16 @@ class WebsocketPlaystateSessionTests(unittest.TestCase):
 
         self.assertEqual(self.metadata_requests, [100])
         self.assertEqual([write[1] for write in self.writes], [300.0, 400.0])
+
+    def test_repeated_playstate_of_a_paused_session_is_written_once(self):
+        self.play('1', 100, 300000)
+        self.play('1', 100, 400000, state='paused')
+        self.play('1', 100, 400000, state='paused')
+        self.play('1', 100, 400000, state='paused')
+        self.play('1', 100, 500000)
+
+        self.assertEqual([write[1] for write in self.writes],
+                         [300.0, 400.0, 500.0])
 
     def test_episode_playstates_of_its_file_are_fetched_before_the_db_locks(self):
         self.play('1', 300, 300000)

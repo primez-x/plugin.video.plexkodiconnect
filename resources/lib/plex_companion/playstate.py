@@ -46,8 +46,7 @@ def update_player_info(players):
     for player in players.values():
         playerid = player['playerid']
         app.PLAYSTATE.player_states[playerid].update(js.get_player_props(playerid))
-        app.PLAYSTATE.player_states[playerid]['volume'] = js.get_volume()
-        app.PLAYSTATE.player_states[playerid]['muted'] = js.get_muted()
+        app.PLAYSTATE.player_states[playerid].update(js.get_volume_and_muted())
 
 
 class PlaystateMgr(backgroundthread.KillableThread):
@@ -321,9 +320,8 @@ class PlaystateMgr(backgroundthread.KillableThread):
                 app.APP.deregister_thread(self)
                 log.info("----===## PlaystateMgr stopped ##===----")
 
-    def _should_poll_playlists(self, idle):
+    def _should_poll_playlists(self):
         return playlist_poll_due(getattr(app.APP, 'kodi_playlists_changed', None),
-                                 idle,
                                  self.last_playlist_poll,
                                  monotonic())
 
@@ -359,7 +357,7 @@ class PlaystateMgr(backgroundthread.KillableThread):
                 # Bind the Companion port if an earlier attempt found it busy
                 self._start_webserver()
                 # Check for Kodi playlist changes first
-                if self._should_poll_playlists(idle=signaled_playback_stop):
+                if self._should_poll_playlists():
                     self._poll_playlists()
                 # Make sure we are registered as a player
                 now = timing.unix_timestamp()

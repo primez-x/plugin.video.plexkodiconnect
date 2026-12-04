@@ -113,7 +113,6 @@ DB_MUSIC_PATH = None
 DB_TEXTURE_VERSION = None
 DB_TEXTURE_PATH = None
 DB_PLEX_PATH = xbmcvfs.translatePath("special://database/plex.db")
-DB_PLEX_COPY_PATH = xbmcvfs.translatePath("special://database/plex-copy.db")
 
 EXTERNAL_SUBTITLE_TEMP_PATH = xbmcvfs.translatePath(
     "special://profile/addon_data/%s/temp/" % ADDON_ID)
@@ -700,13 +699,21 @@ def _find_latest_db(db_kind_regex):
     return max(matches, key=lambda x: x[1])
 
 
+# True once database_paths() found the Kodi databases in this Python process
+_DATABASE_PATHS_FOUND = False
+
+
 def database_paths():
     '''
     Set the Kodi database paths - PKC will choose the HIGHEST available
     database version. You should thus never downgrade Kodi.
     Will raise RuntimeError if the current Kodi version is not supported or
-    if a certain DB is not found.
+    if a certain DB is not found. Searches the Kodi database folder only once
+    per Python process: Kodi creates new databases only when it starts
     '''
+    global _DATABASE_PATHS_FOUND
+    if _DATABASE_PATHS_FOUND:
+        return
     if KODIVERSION not in (19, 20, 21, 22):
         raise RuntimeError(f'Kodiversion {KODIVERSION} not supported by PKC')
 
@@ -718,3 +725,4 @@ def database_paths():
         db_path, db_version = _find_latest_db(regex)
         setattr(thismodule, pathstring, db_path)
         setattr(thismodule, versionstring, db_version)
+    _DATABASE_PATHS_FOUND = True

@@ -82,7 +82,8 @@ def get_correct_position(info, playqueue):
 
 def create_requests_session():
     s = requests.Session()
-    s.headers = proxy_headers()
+    # Keep the requests defaults such as "Accept-Encoding: gzip, deflate"
+    s.headers.update(proxy_headers())
     s.verify = app.CONN.verify_ssl_cert
     if app.CONN.ssl_cert_path:
         s.cert = app.CONN.ssl_cert_path

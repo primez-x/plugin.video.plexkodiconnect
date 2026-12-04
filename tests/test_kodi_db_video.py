@@ -240,6 +240,66 @@ class KodiVideoDBTests(unittest.TestCase):
         conn.close()
 
 
+    def test_playing_file_is_found_by_path_and_filename(self):
+        video = load_video_module()
+        conn = sqlite3.connect(':memory:')
+        conn.executescript('''
+            CREATE TABLE path (idPath INTEGER PRIMARY KEY, strPath TEXT);
+            CREATE UNIQUE INDEX ix_path ON path (strPath);
+            CREATE TABLE files (idFile INTEGER PRIMARY KEY, idPath INTEGER,
+                                strFilename TEXT);
+            CREATE INDEX ix_files ON files (idPath, strFilename);
+            CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+            CREATE TABLE episode (idEpisode INTEGER PRIMARY KEY, idFile INTEGER);
+            INSERT INTO path VALUES (1, 'smb://nas/movies/');
+            INSERT INTO path VALUES (2, 'smb://nas/other/');
+            INSERT INTO path VALUES (3, 'smb:///nas/shows/');
+            INSERT INTO files VALUES (10, 2, 'a.mkv');
+            INSERT INTO files VALUES (11, 1, 'a.mkv');
+            INSERT INTO files VALUES (12, 3, 'e.mkv');
+            INSERT INTO movie VALUES (5, 11);
+            INSERT INTO episode VALUES (6, 12);
+        ''')
+        database = object.__new__(video.KodiVideoDB)
+        database.cursor = conn.cursor()
+
+        self.assertEqual(
+            database.video_id_from_filename('a.mkv', 'smb://nas/movies/'),
+            (5, 'movie'))
+        # A path Kodi stored with a tripled slash is still found
+        self.assertEqual(
+            database.video_id_from_filename('e.mkv', 'smb://nas/shows/'),
+            (6, 'episode'))
+        self.assertIsNone(
+            database.video_id_from_filename('a.mkv', 'smb://nas/unknown/'))
+        self.assertIsNone(
+            database.video_id_from_filename('b.mkv', 'smb://nas/movies/'))
+        conn.close()
+
+    def test_names_are_matched_exactly_before_ignoring_the_case(self):
+        video = load_video_module()
+        conn = sqlite3.connect(':memory:')
+        conn.executescript('''
+            CREATE TABLE genre (genre_id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE genre_link (genre_id INTEGER, media_id INTEGER,
+                                     media_type TEXT);
+            INSERT INTO genre VALUES (1, 'drama');
+            INSERT INTO genre VALUES (2, 'Drama');
+        ''')
+        database = object.__new__(video.KodiVideoDB)
+        database.cursor = conn.cursor()
+
+        database._modify_link_and_table(7, 'movie', ['Drama', 'COMEDY'],
+                                        'genre_link', 'genre', 'genre_id')
+        database._modify_link_and_table(8, 'movie', ['comedy'],
+                                        'genre_link', 'genre', 'genre_id')
+
+        links = conn.execute('SELECT media_id, name FROM genre_link '
+                             'JOIN genre USING (genre_id) '
+                             'ORDER BY media_id, name').fetchall()
+        self.assertEqual(links, [(7, 'COMEDY'), (7, 'Drama'), (8, 'COMEDY')])
+        conn.close()
+
     def test_music_playcount_matches_only_what_set_playcount_would_write(self):
         load_video_module()
         music = importlib.import_module('resources.lib.kodi_db.music')

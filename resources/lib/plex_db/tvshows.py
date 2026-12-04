@@ -228,6 +228,16 @@ class TVShows(object):
                             'GROUP BY kodi_fileid HAVING COUNT(*) > 1)')
         return [x[0] for x in self.cursor.fetchall()]
 
+    def shared_file_ids(self):
+        """
+        Returns the set of Kodi file ids used as kodi_fileid by several
+        episodes
+        """
+        self.cursor.execute('SELECT kodi_fileid FROM episode '
+                            'WHERE kodi_fileid IS NOT NULL '
+                            'GROUP BY kodi_fileid HAVING COUNT(*) > 1')
+        return {x[0] for x in self.cursor.fetchall()}
+
     @staticmethod
     def entry_to_episode(entry):
         if not entry:

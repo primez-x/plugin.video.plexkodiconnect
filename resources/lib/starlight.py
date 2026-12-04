@@ -3,6 +3,7 @@
 Plex JSON becomes PKC metadata before PKC resolves native library identities.
 Kodi imports remain local so catalogue transforms can run without Kodi.
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -21,6 +22,12 @@ HUBS = {'trending': 'top_watchlisted', 'popular': 'trending-plex',
 KEY = re.compile(r'[A-Za-z0-9_-]{1,128}')
 PERSON_KEY = re.compile(r'[0-9a-f]{24}')
 SLUG = re.compile(r'[a-z0-9][a-z0-9-]{0,80}')
+# Plex items per metadata request and parallel requests in hydrate()
+HYDRATE_BATCH_SIZE = 20
+HYDRATE_WORKERS = 4
+# discover_cache kinds of the cached Plex JSON answers
+HUB_CACHE = 'starlight_hub'
+DETAIL_CACHE = 'starlight_detail'
 
 
 def route(endpoint, **params):
@@ -161,10 +168,17 @@ def hydrate(records):
     """Fetch external identities in batches; Discover ignores includeGuids."""
     wanted = [r['ratingKey'] for r in records if r.get('type') in ('movie', 'show')
               and KEY.fullmatch(str(r.get('ratingKey', ''))) and not r.get('Guid')]
+    urls = [METADATA + '/library/metadata/' + ','.join(wanted[start:start + HYDRATE_BATCH_SIZE])
+            + '?includeGuids=1&X-Plex-Container-Size=%s' % HYDRATE_BATCH_SIZE
+            for start in range(0, len(wanted), HYDRATE_BATCH_SIZE)]
+    if len(urls) > 1:
+        with ThreadPoolExecutor(max_workers=HYDRATE_WORKERS) as executor:
+            containers = list(executor.map(_fetch, urls))
+    else:
+        containers = [_fetch(url) for url in urls]
     details = {}
-    for start in range(0, len(wanted), 20):
-        url = METADATA + '/library/metadata/' + ','.join(wanted[start:start + 20])
-        for record in _fetch(url + '?includeGuids=1&X-Plex-Container-Size=20').get('Metadata', []):
+    for container in containers:
+        for record in container.get('Metadata', []):
             details[record.get('ratingKey')] = record
     return [dict(record, **{k: v for k, v in details.get(record.get('ratingKey'), {}).items()
                             if k != 'userState' or k not in record}) for record in records]
@@ -232,12 +246,20 @@ def watchlist_request(key, action, kind='movie'):
     return {'rating_key': key, 'plex_type': kind}
 
 
-def _fetch(url):
+def _fetch(url, cache_kind=None):
+    """
+    Returns the MediaContainer of the Plex JSON answer for url. cache_kind:
+    discover_cache kind to reuse a fresh answer for the same Plex account
+    """
     from . import clientinfo, discover_cache, entrypoint, plex_discover, utils
     from .downloadutils import DownloadUtils
     account = discover_cache.active_account_hash()
     if not account or not utils.window('plex_token') or utils.window('plex_restricteduser') == 'true':
         raise entrypoint.ListingException()
+    if cache_kind:
+        payload = discover_cache.read_json(url, cache_kind)
+        if payload is not None:
+            return payload
     headers = clientinfo.getXArgsDeviceInfo(
         {'X-Plex-Token': utils.window('plex_token'), 'Accept': 'application/json'}, include_token=False)
     response = DownloadUtils().downloadUrl(url, authenticate=False, headerOptions=headers,
@@ -258,16 +280,19 @@ def _fetch(url):
         raise entrypoint.ListingException()
     if not isinstance(payload, dict):
         raise entrypoint.ListingException()
+    if cache_kind:
+        discover_cache.put_json(url, payload, cache_kind, account)
     return payload
 
 
-def _pages(url):
+def _pages(url, cache_kind=None):
     from . import discover_cache, entrypoint
     account = discover_cache.active_account_hash()
     records, start = [], 0
     while True:
         page = _fetch(url + ('&' if '?' in url else '?') + urlencode({
-            'X-Plex-Container-Start': start, 'X-Plex-Container-Size': 100}))
+            'X-Plex-Container-Start': start, 'X-Plex-Container-Size': 100}),
+            cache_kind)
         if not discover_cache.account_matches(account):
             raise entrypoint.ListingException()
         batch = page.get('Metadata', [])
@@ -381,7 +406,7 @@ def _person(params):
         key = matches[0].get('metadataId')
         if not PERSON_KEY.fullmatch(str(key)):
             return
-    people = _fetch(DISCOVER + '/library/people/' + key).get('Metadata', [])
+    people = _fetch(DISCOVER + '/library/people/' + key, DETAIL_CACHE).get('Metadata', [])
     if people and discover_cache.account_matches(account):
         publish_person(window, request, person_properties(people[0]))
     if (not params.get('request')
@@ -439,14 +464,14 @@ def dispatch(path, params):
                 'trending': 'trending-' + genre, 'popular': 'genre-popular',
                 'upcoming': 'coming-soon'}.get(hub, 'top-watchlisted')) if genre else (
                     DISCOVER + '/hubs/sections/home/' + HUBS[hub])
-            records = _pages(url)
+            records = _pages(url, HUB_CACHE)
             if hub in ('movies', 'tvshows'):
                 records = [r for r in records if r.get('type') == ('movie' if hub == 'movies' else 'show')]
             if hub == 'top_rated':
                 records.sort(key=lambda r: -float(r.get('rating') or r.get('audienceRating') or 0))
             _emit(build_cards(hydrate(records), url, account_hash=account))
         elif name == 'genres':
-            container = _fetch(DISCOVER + '/hubs/sections/home/genres')
+            container = _fetch(DISCOVER + '/hubs/sections/home/genres', HUB_CACHE)
             cards = []
             for genre in container.get('Directory', []):
                 slug = genre.get('slug', '')
@@ -473,11 +498,11 @@ def dispatch(path, params):
                     _emit(build_cards(hydrate(titles), url, online=True, account_hash=account))
         elif name == 'credits':
             url = DISCOVER + '/library/people/' + params['person_key'] + '/credits'
-            _emit(build_cards(hydrate(credits(_fetch(url))), url, account_hash=account))
+            _emit(build_cards(hydrate(credits(_fetch(url, DETAIL_CACHE))), url, account_hash=account))
         elif name == 'images':
             url = DISCOVER + '/library/people/' + params['person_key']
-            person = (_fetch(url).get('Metadata') or [{}])[0]
-            _image_cards(person_images(_fetch(url + '/images'), person))
+            person = (_fetch(url, DETAIL_CACHE).get('Metadata') or [{}])[0]
+            _image_cards(person_images(_fetch(url + '/images', DETAIL_CACHE), person))
         elif name == 'cast' and params.get('dbid'):
             from .plex_db import PlexDB
             from . import plex_functions
@@ -494,7 +519,7 @@ def dispatch(path, params):
             _trailers(params['rating_key'], play=name == 'trailer')
         else:
             url = METADATA + '/library/metadata/' + params['rating_key'] + '?includeGuids=1'
-            records = _fetch(url).get('Metadata', [])
+            records = _fetch(url, DETAIL_CACHE).get('Metadata', [])
             if name == 'artwork':
                 _image_cards([{'type': key, 'url': value} for r in records for key, value in artwork(r).items()])
             else:

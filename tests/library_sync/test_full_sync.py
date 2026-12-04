@@ -36,11 +36,16 @@ class FullSyncPlaystateLockTests(unittest.TestCase):
             'resources.lib.timing': {},
             'resources.lib.backgroundthread': {
                 'KillableThread': fakes.KillableThread},
-            'resources.lib.variables': {},
+            'resources.lib.variables': {
+                'PLEX_TYPE_SHOW': 'show',
+                'PLEX_TYPE_SEASON': 'season',
+                'PLEX_TYPE_EPISODE': 'episode',
+                'PLEX_TYPE_ARTIST': 'artist',
+                'PLEX_TYPE_ALBUM': 'album',
+                'PLEX_TYPE_SONG': 'song'},
             'resources.lib.app': {'SYNC': SimpleNamespace()},
             'resources.lib.plex_functions': {},
             'resources.lib.itemtypes': {},
-            'resources.lib.path_ops': {},
             'resources.lib.playstate': {},
         })
         self.module.PLAYSTATE_BATCH_SIZE = 2
@@ -69,9 +74,9 @@ class FullSyncPlaystateLockTests(unittest.TestCase):
         self.section.iterator = failing_videos()
         self.sync.playstate_per_section(self.section)
 
+        # No DB lock is taken while waiting for the PMS
         self.assertEqual(self.section.events, [
             'enter', 'a', 'b', 'exit',
-            'enter', 'exit',
         ])
         self.assertFalse(self.section.locked)
         self.assertFalse(self.sync.successful)
@@ -114,10 +119,13 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         self.items_processed = False
         self.process_successful = True
         self.playstate_xmls = []
+        # {(pass, plex_type): xmls} to report instead of playstate_xmls
+        self.section_xmls = {}
         self.playstate_changed = False
         self.unsynced_playstate_items = False
         self.playstate_error = None
         self.iterator_error_pass = None
+        # plex_ids in the Plex DB that the PMS did not report
         self.stale_plex_ids = {}
         self.removed = []
         self.cancel_after_processing = False
@@ -145,6 +153,15 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
             def join(self):
                 pass
 
+        class FillMetadataQueue(Worker):
+            def __init__(self, repair, section_queue, *args):
+                self.section_queue = section_queue
+
+            def join(self):
+                # Takes the sections of the pass for new and changed items
+                while self.section_queue.get() is not None:
+                    pass
+
         class FunctionAsTask(object):
             def __init__(self, function, callback, *args, **kwargs):
                 self.run = lambda: function(*args, **kwargs)
@@ -156,8 +173,7 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         class PlaystateContext(object):
             def __init__(self, current_time):
                 self.userdata_changed = False
-                self.plexdb = SimpleNamespace(
-                    update_last_sync=lambda *args: None)
+                self.plexdb = SimpleNamespace(shared_file_ids=lambda: set())
 
             def __enter__(self):
                 return self
@@ -191,14 +207,16 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
             # New and changed items are reported via ProcessMetadataThread
             if last_viewed_at is None and updated_at is not None:
                 return FakeIterator([])
-            return FakeIterator(test.playstate_xmls)
+            return FakeIterator(test.section_xmls.get(
+                (phase, plex_type), test.playstate_xmls))
 
         def deletion_context(plex_type):
             class Context(object):
                 def __init__(self, current_time):
                     self.plexdb = SimpleNamespace(
-                        plex_id_by_last_sync=lambda *args: list(
-                            test.stale_plex_ids.pop(plex_type, [])))
+                        plex_ids=lambda plex_type: list(
+                            test.stale_plex_ids.pop(plex_type, [])),
+                        is_recorded=lambda plex_id, plex_type: True)
 
                 def __enter__(self):
                     return self
@@ -220,7 +238,7 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
             'resources.lib.library_sync.get_metadata': {
                 'GetMetadataThread': Worker},
             'resources.lib.library_sync.fill_metadata_queue': {
-                'FillMetadataQueue': Worker},
+                'FillMetadataQueue': FillMetadataQueue},
             'resources.lib.library_sync.process_metadata': {
                 'ProcessMetadataThread': ProcessMetadataThread},
             'resources.lib.library_sync.common': {
@@ -252,8 +270,7 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
                 'PLEX_TYPE_ARTIST': 'artist',
                 'PLEX_TYPE_ALBUM': 'album',
                 'PLEX_TYPE_SONG': 'song',
-                'DB_PLEX_PATH': 'plex.db',
-                'DB_PLEX_COPY_PATH': 'plex-copy.db'},
+                'DB_PLEX_PATH': 'plex.db'},
             'resources.lib.app': {'SYNC': self.app.SYNC,
                                   'APP': self.app.APP},
             'resources.lib.plex_functions': {
@@ -264,9 +281,9 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
                     ('Season', 'season'), ('Episode', 'episode'),
                     ('Artist', 'artist'), ('Album', 'album'),
                     ('Song', 'song'))},
-            'resources.lib.path_ops': {'copyfile': lambda *args: None},
             'resources.lib.playstate': {
-                'prefetch_all_shared': lambda: test.events.append('prefetch')},
+                'prefetch_all_shared': lambda max_age=None: test.events.append(
+                    ('prefetch', max_age))},
         })
         self.results = []
         self.sync = self.module.FullSync(repair=False,
@@ -327,8 +344,10 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         # Before the DB locks are taken: before adding items, before the
         # playstate pass for recently watched items and before the pass for
         # every item
+        # Only the first one forces fresh playstates, the others reuse them
         self.run_sync()
-        self.assertEqual(self.events, ['prefetch'] * 3)
+        self.assertEqual(self.events, [('prefetch', 0), ('prefetch', None),
+                                       ('prefetch', None)])
 
     def test_sync_without_changes_does_not_reload_the_library(self):
         # Every item's playstate is checked, none differs from Kodi's
@@ -381,6 +400,30 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         self.cancel_after_processing = True
 
         self.assertEqual(self.run_sync(), [{'video': True, 'music': False}])
+
+    def test_parents_added_with_a_new_item_in_the_last_pass_are_kept(self):
+        # The PMS lists a new episode (song) only after the listings of the
+        # TV shows and seasons (artists and albums). Adding the item also
+        # adds the parents to the Plex DB
+        self.app.SYNC.enable_music = True
+        self.app.SYNC.sections.append(FakeSyncSection('artist'))
+        self.unsynced_playstate_items = True
+        self.section_xmls = {
+            ('all', 'episode'): [ET.Element(
+                'Video', ratingKey='30', parentRatingKey='20',
+                grandparentRatingKey='10')],
+            ('all', 'song'): [ET.Element(
+                'Track', ratingKey='60', parentRatingKey='50',
+                grandparentRatingKey='40')],
+        }
+        self.stale_plex_ids = {'show': [10, 11], 'season': [20, 21],
+                               'artist': [40, 41], 'album': [50, 51]}
+
+        self.run_sync()
+        # Only the items no longer on the PMS are deleted
+        self.assertEqual(sorted(self.removed), [
+            (11, 'show'), (21, 'season'), (41, 'artist'), (51, 'album')])
+        self.assertEqual(self.results, [True])
 
     def test_music_library_is_reloaded_only_with_music_sync(self):
         self.app.SYNC.enable_music = True

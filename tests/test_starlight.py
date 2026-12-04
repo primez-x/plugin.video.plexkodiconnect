@@ -193,6 +193,21 @@ class StarlightTests(unittest.TestCase):
         self.assertFalse(self.provider.publish_person(window, 'old', {'Biography':'wrong'}))
         self.assertNotIn('Starlight.Person.Biography', window.fields)
 
+    def test_large_lists_fetch_metadata_batches_in_parallel_in_source_order(self):
+        records = [{'ratingKey': 'k%02d' % number, 'type': 'movie'}
+                   for number in range(45)]
+
+        def fetch(url):
+            keys = url.split('/library/metadata/')[1].split('?')[0].split(',')
+            return {'Metadata': [{'ratingKey': key, 'Guid': [{'id': key}]}
+                                 for key in keys]}
+        with patch.object(self.provider, '_fetch', side_effect=fetch) as mock:
+            result = self.provider.hydrate(records)
+        self.assertEqual(mock.call_count, 3)
+        self.assertEqual([r['ratingKey'] for r in result],
+                         [r['ratingKey'] for r in records])
+        self.assertTrue(all(r['Guid'] == [{'id': r['ratingKey']}] for r in result))
+
     def test_online_info_initializes_the_existing_watchlist_status_contract(self):
         from test_discover_listing import load_entrypoint
         entrypoint, _, _, _ = load_entrypoint()

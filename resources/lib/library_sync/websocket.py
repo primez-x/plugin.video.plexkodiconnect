@@ -297,7 +297,7 @@ def process_playing(data):
             if not typus or 'kodi_fileid' not in typus:
                 # Item not (yet) in Kodi library or not affiliated with a file
                 continue
-            if utils.settings('plex_serverowned') == 'false':
+            if utils.cached_setting('plex_serverowned') == 'false':
                 # Not our PMS, we are not authorized to get the sessions
                 # On the bright side, it must be us playing :-)
                 session = {}
@@ -320,7 +320,7 @@ def process_playing(data):
             _store_playstate_session(session_id, session)
             LOG.debug('Updated current sessions. They are: %s',
                       PLAYSTATE_SESSIONS)
-        if utils.settings('plex_serverowned') != 'false':
+        if utils.cached_setting('plex_serverowned') != 'false':
             # Identify the user - same one as signed on with PKC? Skip
             # update if neither session's username nor userid match
             # (Owner sometime's returns id '1', not always)
@@ -374,6 +374,10 @@ def process_playing(data):
                 continue
         else:
             mark_played = False
+            if session.get('written_resume') == resume:
+                # E.g. paused elsewhere: the PMS repeats the playstate the
+                # Kodi DB already holds. Only its time would change
+                continue
         LOG.debug('Update playstate for user %s for %s with plex id %s to '
                   'viewCount %s, resume %s, mark_played %s for item %s',
                   app.ACCOUNT.plex_username, session['kodi_type'], plex_id,
@@ -394,6 +398,7 @@ def process_playing(data):
                                  session['kodi_fileid_2'],
                                  timing.unix_timestamp(),
                                  plex_id)
+        session['written_resume'] = resume
 
 
 def cache_artwork(plex_id, plex_type, kodi_id=None, kodi_type=None):

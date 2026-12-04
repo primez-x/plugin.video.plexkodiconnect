@@ -9,16 +9,14 @@ from datetime import datetime
 from unicodedata import normalize
 from threading import Lock, local
 from contextlib import contextmanager
+from types import SimpleNamespace
 import urllib
 # even with the above import urllib, Python3 sometimes runs into this issue
 # AttributeError: module 'urllib' has no attribute 'parse'
 # Hence import explicitly
 import urllib.parse
-# Originally tried faster cElementTree, but does NOT work reliably with Kodi
-# etree parse unsafe; make sure we're always receiving unicode
-from .defusedxml import ElementTree as etree
-from .defusedxml.ElementTree import ParseError
 import xml.etree.ElementTree as undefused_etree
+from xml.etree.ElementTree import ParseError
 from functools import wraps
 import re
 import gc
@@ -62,18 +60,62 @@ SAFE_URL_CHARACTERS = "%/:=&?~#+!$,;'@()*[]"
 HTTP_DAV_FTP = re.compile(r'(http(s)?|dav(s)?|(s)?ftp)://((.+):(.+)@)?([\w\.]+)(:([\d]+))?/')
 
 
+def _reject_dtd(*args):
+    raise ParseError('XML with DTD or entity declarations is not accepted')
+
+
+class _NoDtdTreeBuilder(undefused_etree.TreeBuilder):
+    """
+    Expat calls doctype() at the start of a DTD, before any entity
+    declaration in the DTD. Refusing a DTD thus refuses all entity
+    declarations: expat cannot expand entities (e.g. "billion laughs") or load
+    external resources. Expat decodes the document first, so this works for
+    every encoding, and ignores "<!DOCTYPE" in comments, CDATA and attributes
+    """
+    doctype = staticmethod(_reject_dtd)
+
+
+def _xml_fromstring(text):
+    parser = undefused_etree.XMLParser(target=_NoDtdTreeBuilder())
+    expat = getattr(parser, 'parser', None)
+    if expat is not None:
+        # The Python XMLParser (without the C accelerator) calls doctype()
+        # only at the end of a DTD with a public or system identifier
+        expat.StartDoctypeDeclHandler = _reject_dtd
+    parser.feed(text)
+    return parser.close()
+
+
+def _xml_parse(source):
+    """
+    Returns an ElementTree for source, a file path or a file object opened in
+    binary mode. Raises IOError if a path cannot be read
+    """
+    if isinstance(source, str):
+        with open(source, 'rb') as xml_file:
+            data = xml_file.read()
+    else:
+        data = source.read()
+    return undefused_etree.ElementTree(_xml_fromstring(data))
+
+
+# Parses untrusted XML (PMS answers, Companion and websocket messages, Kodi
+# XML files) with the C accelerated xml.etree.ElementTree, refusing DTD and
+# entity declarations
+etree = SimpleNamespace(fromstring=_xml_fromstring, parse=_xml_parse)
+
+
 def garbageCollect():
     gc.collect(2)
 
 
 def setGlobalProperty(key, val):
-    xbmcgui.Window(10000).setProperty(
-        'plugin.video.plexkodiconnect.{0}'.format(key), val)
+    WINDOW.setProperty('plugin.video.plexkodiconnect.{0}'.format(key), val)
 
 
 def setGlobalBoolProperty(key, boolean):
-    xbmcgui.Window(10000).setProperty(
-        'plugin.video.plexkodiconnect.{0}'.format(key), boolean and '1' or '')
+    WINDOW.setProperty('plugin.video.plexkodiconnect.{0}'.format(key),
+                       boolean and '1' or '')
 
 
 def getGlobalProperty(key):
@@ -143,7 +185,7 @@ def settings_batch():
 
     The shared instance sees its own writes but not changes made elsewhere
     after the block started. Use it only around short bursts of reads, e.g.
-    app.init(); never hold it across waits.
+    app.init(). After a wait inside the block, call refresh_settings_batch()
     """
     if getattr(_SETTINGS_BATCH, 'addon', None) is not None:
         # Nested batch - keep using the outer instance
@@ -154,6 +196,15 @@ def settings_batch():
         yield
     finally:
         _SETTINGS_BATCH.addon = None
+
+
+def refresh_settings_batch():
+    """
+    Lets the settings_batch() of the current thread, if any, see the changes
+    made elsewhere since the batch started, e.g. after a wait
+    """
+    if getattr(_SETTINGS_BATCH, 'addon', None) is not None:
+        _SETTINGS_BATCH.addon = xbmcaddon.Addon('plugin.video.plexkodiconnect')
 
 
 def _invalidate_cached_settings_locked():
@@ -572,8 +623,7 @@ def init_dbs():
     from . import kodi_db, plex_db
     # Ensure that Plex DB is set-up
     plex_db.initialize()
-    # Hack to speed up look-ups for actors (giant table!)
-    kodi_db.create_kodi_db_indicees()
+    kodi_db.drop_redundant_kodi_db_indices()
     kodi_db.setup_kodi_default_entries()
     with kodi_db.KodiVideoDB() as kodidb:
         # Setup the paths for addon-paths (even when using direct paths)

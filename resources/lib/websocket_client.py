@@ -88,47 +88,60 @@ def alexa_on_message(ws, message):
                   type(err).__name__)
 
 
+# Connection status last written per setting. Do not write an unchanged
+# status again: every settings write makes Kodi notify onSettingsChanged, and
+# the service then reads its settings again
+_STATUS_WRITTEN = {}
+
+
+def _set_status(name, message):
+    key = name + SETTINGS_STRING
+    if _STATUS_WRITTEN.get(key) == message:
+        return
+    utils.settings(key, value=message)
+    _STATUS_WRITTEN[key] = message
+
+
 def on_error(ws, error):
     if ws.should_cancel() or ws.should_suspend():
         return
-    status = ws.name + SETTINGS_STRING
     if isinstance(error, IOError):
         # We are probably offline
         log.debug('%s: IOError connecting', ws.name)
         # Status = IOError - not connected
-        utils.settings(status, value=utils.lang(39092))
+        _set_status(ws.name, utils.lang(39092))
         ws.sleep_cycle()
     elif isinstance(error, websocket.WebSocketTimeoutException):
         log.debug('%s: WebSocketTimeoutException', ws.name)
         # Status = 'Timeout - not connected'
-        utils.settings(status, value=utils.lang(39091))
+        _set_status(ws.name, utils.lang(39091))
         ws.sleep_cycle()
     elif isinstance(error, websocket.WebSocketConnectionClosedException):
         log.debug('%s: WebSocketConnectionClosedException', ws.name)
         # Status = Not connected
-        utils.settings(ws.name + SETTINGS_STRING, value=utils.lang(15208))
+        _set_status(ws.name, utils.lang(15208))
     elif isinstance(error, websocket.WebSocketBadStatusException):
         # Most likely Alexa not connecting, throwing a 403
         log.debug('%s: got a bad HTTP status (%s)',
                   ws.name, type(error).__name__)
         # Status = <value of exception>
-        utils.settings(status, value=str(error))
+        _set_status(ws.name, str(error))
         ws.sleep_cycle()
     elif isinstance(error, websocket.WebSocketException):
         log.error('%s: got another websocket exception (%s)',
                   ws.name, type(error).__name__)
         # Status = Error
-        utils.settings(status, value=utils.lang(257))
+        _set_status(ws.name, utils.lang(257))
         ws.sleep_cycle()
     elif isinstance(error, SystemExit):
         log.debug('%s: SystemExit detected', ws.name)
         # Status = Not connected
-        utils.settings(ws.name + SETTINGS_STRING, value=utils.lang(15208))
+        _set_status(ws.name, utils.lang(15208))
     else:
         log.error('%s: got an unexpected exception (%s)',
                   ws.name, type(error).__name__)
         # Status = Error
-        utils.settings(status, value=utils.lang(257))
+        _set_status(ws.name, utils.lang(257))
 
 
 def on_close(ws):
@@ -137,7 +150,7 @@ def on_close(ws):
     """
     log.debug('%s: connection closed', ws.name)
     # Status = Not connected
-    utils.settings(ws.name + SETTINGS_STRING, value=utils.lang(15208))
+    _set_status(ws.name, utils.lang(15208))
 
 
 def on_open(ws):
@@ -146,7 +159,7 @@ def on_open(ws):
         return
     log.debug('%s: connected', ws.name)
     # Status = Connected
-    utils.settings(ws.name + SETTINGS_STRING, value=utils.lang(13296))
+    _set_status(ws.name, utils.lang(13296))
     ws.sleeptime = 0
 
 
@@ -225,8 +238,7 @@ class PlexWebSocketApp(websocket.WebSocketApp,
                 # Status = Disabled
                 message = utils.lang(24023)
             try:
-                utils.settings(self.name + SETTINGS_STRING,
-                               value=message)
+                _set_status(self.name, message)
             except RuntimeError as err:
                 # PKC is being replaced (add-on update): its settings are gone
                 log.debug('%s: could not set the connection status (%s)',
@@ -276,14 +288,12 @@ class PMSWebsocketApp(PlexWebSocketApp):
         return get_pms_uri()
 
     def set_suspension_settings_status(self):
-        if utils.settings('enableBackgroundSync') != 'true':
+        if utils.cached_setting('enableBackgroundSync') != 'true':
             # Status = Disabled
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(24023))
+            _set_status(self.name, utils.lang(24023))
         else:
             # Status = 'Suspended - not connected'
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(39093))
+            _set_status(self.name, utils.lang(39093))
 
 
 class AlexaWebsocketApp(PlexWebSocketApp):
@@ -305,22 +315,18 @@ class AlexaWebsocketApp(PlexWebSocketApp):
             not app.ACCOUNT.plex_token
 
     def set_suspension_settings_status(self):
-        if utils.settings('enable_alexa') != 'true':
+        if utils.cached_setting('enable_alexa') != 'true':
             # Status = Disabled
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(24023))
+            _set_status(self.name, utils.lang(24023))
         elif app.ACCOUNT.restricted_user:
             # Status = Managed Plex User - not connected
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(39094))
+            _set_status(self.name, utils.lang(39094))
         elif not app.ACCOUNT.plex_token:
             # Status = Not logged in to plex.tv
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(39226))
+            _set_status(self.name, utils.lang(39226))
         else:
             # Status = 'Suspended - not connected'
-            utils.settings(self.name + SETTINGS_STRING,
-                           value=utils.lang(39093))
+            _set_status(self.name, utils.lang(39093))
 
 
 def get_pms_websocketapp():
