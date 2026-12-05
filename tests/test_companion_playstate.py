@@ -72,6 +72,16 @@ def load_playstate(sent):
     return module
 
 
+PLAYER_TYPES = {0: 'audio', 1: 'video', 2: 'picture'}
+
+
+def players(*playerids):
+    """Active players in the shape json_rpc.get_players() returns"""
+    return {PLAYER_TYPES[playerid]: {'playerid': playerid,
+                                     'type': PLAYER_TYPES[playerid]}
+            for playerid in playerids}
+
+
 def message(state, time_ms, rating_key='100'):
     xml = etree.Element('MediaContainer')
     etree.SubElement(xml, 'Timeline', attrib={'type': 'music',
@@ -106,7 +116,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self.mgr = self.playstate.PlaystateMgr(companion_enabled=False)
 
     def _tick(self, state, time_ms, rating_key='100'):
-        self.mgr.pms_timeline({1: {'playerid': 1}},
+        self.mgr.pms_timeline(players(1),
                               message(state, time_ms, rating_key))
         self.clock[0] += 1
 
@@ -141,7 +151,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
                 playing = _stopped_timeline()
                 playing[playerid].attrib.update(
                     state='playing', time='3865970', ratingKey='100')
-                self.mgr.pms_timeline({playerid: {'playerid': playerid}},
+                self.mgr.pms_timeline(players(playerid),
                                       playing)
                 self.mgr.send_stop()
                 first_stop = list(self.sent)
@@ -213,7 +223,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self.playstate.update_player_info = lambda players: None
         self.playstate.timeline = lambda players: message('playing', 60000)
         self.playstate.js.get_players = lambda: (
-            {1: {'playerid': 1}} if self.clock[0] == 1000 else {})
+            players(1) if self.clock[0] == 1000 else {})
         self.mgr.gdm = SimpleNamespace(start=lambda: None)
         self.mgr._should_poll_playlists = lambda: False
         self.mgr.should_suspend = lambda: False
@@ -239,7 +249,7 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self._tick('playing', 60000)
         audio = _stopped_timeline()
         audio[0].attrib.update(state='playing', time='1000', ratingKey='200')
-        self.mgr.pms_timeline({0: {'playerid': 0}}, audio)
+        self.mgr.pms_timeline(players(0), audio)
         self.clock[0] += 3600
         self.mgr.send_stop()
 
@@ -254,12 +264,12 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self.playstate.update_player_info = lambda players: None
         self.playstate.timeline = lambda players: message('playing', 60000)
 
-        def players():
+        def active_players():
             if self.clock[0] > 1000:
                 self.playstate.app.PLAYSTATE.item = None
-            return {1: {'playerid': 1}}
+            return players(1)
 
-        self.playstate.js.get_players = players
+        self.playstate.js.get_players = active_players
         self.mgr.gdm = SimpleNamespace(start=lambda: None)
         self.mgr._should_poll_playlists = lambda: False
         self.mgr.should_suspend = lambda: False

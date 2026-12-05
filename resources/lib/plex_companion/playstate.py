@@ -291,7 +291,9 @@ class PlaystateMgr(backgroundthread.KillableThread):
         if utils.cached_setting('enablePMSTimeline') == 'false':
             return
         if players:
-            for playerid in set(self.last_observed_pms_msg).difference(players):
+            # players is keyed by Kodi player type; sessions by player id
+            active = {player['playerid'] for player in players.values()}
+            for playerid in set(self.last_observed_pms_msg).difference(active):
                 self.pms_timeline_per_player(playerid, self.stopped_timeline)
         players = players if players else \
             {0: {'playerid': 0}, 1: {'playerid': 1}, 2: {'playerid': 2}}
