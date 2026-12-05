@@ -141,7 +141,8 @@ class ItemBase(object):
     def update_playstate(self, mark_played, view_count, resume, duration,
                          kodi_fileid, kodi_fileid_2, lastViewedAt, plex_id):
         """
-        Use with websockets, not xml
+        Use with websockets, not xml. Returns True only if the playstate was
+        written to every Kodi file
         """
         # If the playback was stopped, check whether we need to increment the
         # playcount. PMS won't tell us the playcount via websockets
@@ -158,12 +159,16 @@ class ItemBase(object):
                      view_count,
                      timing.plex_date_to_kodi(lastViewedAt))
         # kodi_fileid_2: our dirty hack for episodes
+        written = True
         for file_id in (kodi_fileid, kodi_fileid_2):
             if not file_id:
                 continue
             merged = self.merged_playstate(plex_id, file_id, playstate)
-            if merged is not None:
+            if merged is None:
+                written = False
+            else:
                 self.kodidb.set_resume(file_id, *merged)
+        return written
 
     @staticmethod
     def sync_this_item(section_id):

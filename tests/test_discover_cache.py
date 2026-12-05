@@ -140,6 +140,32 @@ class DiscoverCacheTests(unittest.TestCase):
             self.assertFalse(cache.put_json(self.DETAIL_URL, payload,
                                             "starlight_detail", account))
 
+    def test_json_records_have_their_own_cap_and_never_evict_xml_records(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            cache.CACHE_MAX_SOURCE_RECORDS = 2
+            cache.CACHE_MAX_JSON_RECORDS = 2
+            account = cache.active_account_hash()
+            xml_urls = [self.URL + "&n=%d" % number for number in range(2)]
+            json_urls = [self.DETAIL_URL + "/%d" % number for number in range(4)]
+            paths = []
+            for url in xml_urls:
+                self.assertTrue(cache.put_xml(url, [provider_xml()], "hub"))
+                paths.append(cache._source_path(url))
+            for url in json_urls:
+                self.assertTrue(cache.put_json(url, {"Metadata": []},
+                                               "starlight_detail", account))
+                paths.append(cache._source_path(cache.JSON_KEY_PREFIX + url))
+            # Oldest first, the XML records the oldest of all
+            for age, path in enumerate(paths):
+                os.utime(path, (1000 + age, 1000 + age))
+
+            cache.sweep()
+
+            self.assertEqual([Path(path).exists() for path in paths],
+                             [True, True, False, False, True, True])
+
     def test_stale_record_renders_immediately_and_queues_one_refresh(self):
         with tempfile.TemporaryDirectory() as profile:
             cache, _ = load_cache(profile)

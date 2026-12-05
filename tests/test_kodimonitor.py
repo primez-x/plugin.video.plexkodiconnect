@@ -1,4 +1,5 @@
 import importlib
+import sqlite3
 import sys
 import types
 import unittest
@@ -102,6 +103,7 @@ def load_kodimonitor():
     utils = types.ModuleType('resources.lib.utils')
     utils.setGlobalProperty = lambda *args, **kwargs: None
     utils.delete_temporary_subtitles = lambda: None
+    utils.OperationalError = sqlite3.OperationalError
     utils.settings_invalidations = []
     utils.invalidate_cached_settings = \
         lambda: utils.settings_invalidations.append(True)
@@ -539,6 +541,18 @@ class KodiMonitorTests(unittest.TestCase):
 
         self.assertTrue(kodimonitor.app.APP.discover_refresh_event.is_set())
         self.assertFalse(kodimonitor.app.APP.command_event.is_set())
+
+    def test_shuffle_and_repeat_changes_signal_a_playlist_change(self):
+        kodimonitor, _, _, _ = load_kodimonitor()
+        kodimonitor.app.APP.kodi_playlists_changed = Event()
+        monitor = kodimonitor.KodiMonitor()
+
+        monitor.onNotification('xbmc', 'Player.OnSeek', '{}')
+        self.assertFalse(kodimonitor.app.APP.kodi_playlists_changed.is_set())
+        monitor.onNotification(
+            'xbmc', 'Player.OnPropertyChanged',
+            '{"player": {"playerid": 1}, "property": {"shuffled": true}}')
+        self.assertTrue(kodimonitor.app.APP.kodi_playlists_changed.is_set())
 
     def test_command_notification_wakes_the_service_loop(self):
         kodimonitor, _, _, _ = load_kodimonitor()
@@ -2205,6 +2219,52 @@ class KodiMonitorTests(unittest.TestCase):
                              for task in backgroundthread.BGThreader.tasks]
                 self.assertEqual(
                     kodimonitor._clean_file_table in functions, cleaned)
+
+    def test_failed_file_table_cleanup_is_retried_after_direct_path_playback(self):
+        kodimonitor, _, _, backgroundthread = load_kodimonitor()
+        install_playstate_databases(kodimonitor)
+        kodimonitor._playback_progress = lambda *args: (
+            0.0, 1434.96, 1, '2026-08-02 08:53:51')
+        locked = [True]
+
+        class FileTableDB(object):
+            def __enter__(self):
+                if locked[0]:
+                    raise sqlite3.OperationalError('database is locked')
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def obsolete_file_ids(self):
+                return []
+
+        def clean():
+            playstate_db = kodimonitor.kodi_db.KodiVideoDB
+            kodimonitor.kodi_db.KodiVideoDB = FileTableDB
+            try:
+                kodimonitor._clean_file_table()
+            finally:
+                kodimonitor.kodi_db.KodiVideoDB = playstate_db
+
+        def cleaned_after_stop(**status):
+            backgroundthread.BGThreader.tasks = []
+            kodimonitor._record_playstate(
+                dict(playback_status(), **status), ended=True)
+            return kodimonitor._clean_file_table in [
+                getattr(task, 'function', None)
+                for task in backgroundthread.BGThreader.tasks]
+
+        direct = {'kodi_direct_path': True}
+        self.assertFalse(cleaned_after_stop(**direct))
+        # An add-on path playback cleans up, but the database is locked
+        self.assertTrue(cleaned_after_stop(kodi_direct_path=False))
+        clean()
+        # The orphan row is still there: the next stop retries the cleanup
+        self.assertTrue(cleaned_after_stop(**direct))
+        locked[0] = False
+        clean()
+        self.assertFalse(cleaned_after_stop(**direct))
 
     def watched_sibling(self, file_ids, own=16388):
         """Episode 99 shares the Kodi files file_ids and was watched on Plex"""

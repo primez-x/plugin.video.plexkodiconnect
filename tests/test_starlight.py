@@ -208,6 +208,39 @@ class StarlightTests(unittest.TestCase):
                          [r['ratingKey'] for r in records])
         self.assertTrue(all(r['Guid'] == [{'id': r['ratingKey']}] for r in result))
 
+    def test_hub_pages_are_cached_as_one_record(self):
+        import resources.lib as package
+        url = 'https://discover.provider.plex.tv/hubs/sections/home/trending'
+        total = 250
+        pages = []
+
+        def fetch(page_url, cache_kind=None):
+            self.assertIsNone(cache_kind)
+            start = int(page_url.split('X-Plex-Container-Start=')[1].split('&')[0])
+            pages.append(start)
+            return {'totalSize': total, 'Metadata': [
+                {'ratingKey': str(n)} for n in range(start, min(start + 100, total))]}
+        cache = Mock()
+        cache.active_account_hash.return_value = 'account'
+        cache.account_matches.return_value = True
+        cache.read_json.return_value = None
+        with patch.object(package, 'discover_cache', cache, create=True), \
+                patch.object(package, 'entrypoint', Mock(), create=True), \
+                patch.object(self.provider, '_fetch', side_effect=fetch):
+            records = self.provider._pages(url, 'starlight_hub')
+        self.assertEqual(len(records), total)
+        self.assertEqual(pages, [0, 100, 200])
+        cache.put_json.assert_called_once_with(
+            url, {'Metadata': records}, 'starlight_hub', 'account')
+
+        # A fresh record answers without any page request
+        cache.read_json.return_value = {'Metadata': records}
+        with patch.object(package, 'discover_cache', cache, create=True), \
+                patch.object(package, 'entrypoint', Mock(), create=True), \
+                patch.object(self.provider, '_fetch',
+                             side_effect=AssertionError('PMS request')):
+            self.assertEqual(self.provider._pages(url, 'starlight_hub'), records)
+
     def test_online_info_initializes_the_existing_watchlist_status_contract(self):
         from test_discover_listing import load_entrypoint
         entrypoint, _, _, _ = load_entrypoint()

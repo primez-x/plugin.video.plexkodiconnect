@@ -50,6 +50,8 @@ class WebsocketPlaystateSessionTests(unittest.TestCase):
         self.pms_sessions = {}
         writes = self.writes
         events = self.events = []
+        self.write_succeeds = True
+        test = self
 
         class FakeItemtype(object):
             def __init__(self, last_sync):
@@ -67,6 +69,7 @@ class WebsocketPlaystateSessionTests(unittest.TestCase):
                                  duration, kodi_fileid, kodi_fileid_2,
                                  lastplayed, plex_id):
                 writes.append((kodi_fileid, resume, duration, mark_played))
+                return test.write_succeeds
 
         def get_metadata(plex_id):
             self.metadata_requests.append(plex_id)
@@ -153,6 +156,20 @@ class WebsocketPlaystateSessionTests(unittest.TestCase):
 
         self.assertEqual([write[1] for write in self.writes],
                          [300.0, 400.0, 500.0])
+
+    def test_unwritten_playstate_of_a_paused_session_is_retried(self):
+        # The sibling episode of the Kodi file could not be fetched, so
+        # nothing was written: the next repeated message must try again
+        self.play('1', 100, 300000)
+        self.write_succeeds = False
+        self.play('1', 100, 400000, state='paused')
+        self.play('1', 100, 400000, state='paused')
+        self.write_succeeds = True
+        self.play('1', 100, 400000, state='paused')
+        self.play('1', 100, 400000, state='paused')
+
+        self.assertEqual([write[1] for write in self.writes],
+                         [300.0, 400.0, 400.0, 400.0])
 
     def test_episode_playstates_of_its_file_are_fetched_before_the_db_locks(self):
         self.play('1', 300, 300000)

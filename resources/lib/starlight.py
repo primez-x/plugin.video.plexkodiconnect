@@ -286,13 +286,21 @@ def _fetch(url, cache_kind=None):
 
 
 def _pages(url, cache_kind=None):
+    """
+    Returns all Metadata records of the paged answer for url. cache_kind:
+    discover_cache kind to reuse the complete list as one record, so pages of
+    different ages never mix
+    """
     from . import discover_cache, entrypoint
     account = discover_cache.active_account_hash()
+    if cache_kind:
+        cached = discover_cache.read_json(url, cache_kind)
+        if cached is not None:
+            return cached['Metadata']
     records, start = [], 0
     while True:
         page = _fetch(url + ('&' if '?' in url else '?') + urlencode({
-            'X-Plex-Container-Start': start, 'X-Plex-Container-Size': 100}),
-            cache_kind)
+            'X-Plex-Container-Start': start, 'X-Plex-Container-Size': 100}))
         if not discover_cache.account_matches(account):
             raise entrypoint.ListingException()
         batch = page.get('Metadata', [])
@@ -300,10 +308,13 @@ def _pages(url, cache_kind=None):
         start += len(batch)
         total = int(page.get('totalSize', start))
         if start >= total:
-            return records
+            break
         if not batch:
             from .entrypoint import ListingException
             raise ListingException()
+    if cache_kind:
+        discover_cache.put_json(url, {'Metadata': records}, cache_kind, account)
+    return records
 
 
 def build_cards(records, source, online=False, account_hash=None):

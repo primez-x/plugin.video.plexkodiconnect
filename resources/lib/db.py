@@ -83,8 +83,10 @@ def _initial_db_connection_setup(conn, db_path):
     before. Also start a transaction
     """
     if db_path not in _WAL_DB_PATHS:
-        conn.execute('PRAGMA journal_mode = WAL;')
-        _WAL_DB_PATHS.add(db_path)
+        mode = conn.execute('PRAGMA journal_mode = WAL;').fetchone()
+        # SQLite answers with the journal mode that is now active
+        if mode and str(mode[0]).lower() == 'wal':
+            _WAL_DB_PATHS.add(db_path)
     conn.execute('PRAGMA cache_size = -8000;')
     conn.execute('PRAGMA synchronous = NORMAL;')
     conn.execute('PRAGMA temp_store = MEMORY;')

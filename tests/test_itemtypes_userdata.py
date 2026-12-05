@@ -282,6 +282,37 @@ class UpdateUserdataChangeTests(unittest.TestCase):
         self.assertFalse(episode.userdata_changed)
         self.assertEqual(episode.kodidb.playstates[7], kodi_state)
 
+    def test_failed_batch_is_fetched_one_item_at_a_time(self):
+        calls = []
+
+        def playstate_metadata(plex_ids):
+            calls.append(list(plex_ids))
+            if 7 in plex_ids and len(plex_ids) > 1:
+                return None  # The PMS answers 404 for the whole batch
+            return [dict(self.WATCHED, plex_id=plex_id)
+                    for plex_id in plex_ids if plex_id != 7]
+
+        self.playstate.PF.playstate_metadata = playstate_metadata
+        self.assertFalse(self.playstate.fetch_states([5, 6, 7, 8]))
+        self.assertEqual(calls, [[5, 6, 7, 8], [5], [6], [7], [8]])
+        # Only the item the PMS does not know is without a playstate
+        self.assertEqual(sorted(self.playstate._STATES), [5, 6, 8])
+
+    def test_unreachable_pms_is_not_asked_for_every_item_of_a_batch(self):
+        calls = []
+        self.playstate.PF.playstate_metadata = \
+            lambda plex_ids: calls.append(list(plex_ids))
+        self.assertFalse(self.playstate.fetch_states(list(range(50))))
+        self.assertEqual(len(calls), 1 + self.playstate.FETCH_SINGLE_FAILURES)
+        self.assertEqual(self.playstate._STATES, {})
+
+    def test_unauthorized_batch_is_not_retried_per_item(self):
+        calls = []
+        self.playstate.PF.playstate_metadata = \
+            lambda plex_ids: calls.append(list(plex_ids)) or 401
+        self.assertFalse(self.playstate.fetch_states([5, 6]))
+        self.assertEqual(calls, [[5, 6]])
+
     def test_sibling_playstates_are_not_refetched_for_every_progress_message(self):
         requests = self.pms(lambda plex_id: [dict(self.WATCHED,
                                                   plex_id=plex_id)])
@@ -352,6 +383,29 @@ class UpdateUserdataChangeTests(unittest.TestCase):
                                  '2026-10-03 12:00:00', 5)
         self.assertEqual(episode.kodidb.playstates[7],
                          (0, 8178, 2, '2026-10-03 12:00:00'))
+
+    def test_websocket_playstate_reports_whether_every_file_was_written(self):
+        kodi_state = (0.0, 8178, 1, '2026-10-01 12:00:00')
+        episode = self.item(
+            'tvshows', 'Episode',
+            {'kodi_fileid': 7, 'kodi_fileid_2': None, 'kodi_id': 1,
+             'kodi_type': 'episode'},
+            {7: kodi_state}, file_episodes={7: [5, 6]})
+        # The playstate of episode 6, sharing the file, could not be fetched
+        self.pms(lambda plex_id: None)
+        self.assertFalse(self.playstate.fetch_states([6]))
+        self.assertFalse(episode.update_playstate(
+            False, 0, 300, 8178, 7, None, '2026-10-03 12:00:00', 5))
+        self.assertEqual(episode.kodidb.writes, [])
+        # Now the file is not shared: everything is written
+        episode = self.item(
+            'tvshows', 'Episode',
+            {'kodi_fileid': 7, 'kodi_fileid_2': None, 'kodi_id': 1,
+             'kodi_type': 'episode'},
+            {7: kodi_state}, file_episodes={7: [5]})
+        self.assertTrue(episode.update_playstate(
+            False, 0, 300, 8178, 7, None, '2026-10-03 12:00:00', 5))
+        self.assertEqual(episode.kodidb.playstates[7][0], 300)
 
     def pin_clock(self):
         clock = patch.object(self.playstate, 'monotonic', lambda: 100.0)

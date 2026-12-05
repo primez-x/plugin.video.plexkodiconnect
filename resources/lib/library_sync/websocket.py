@@ -390,15 +390,16 @@ def process_playing(data):
                                 session['kodi_fileid_2']))
         func = itemtypes.ITEMTYPE_FROM_KODITYPE[session['kodi_type']]
         with func(None) as fkt:
-            fkt.update_playstate(mark_played,
-                                 session['viewCount'],
-                                 resume,
-                                 session['duration'],
-                                 session['kodi_fileid'],
-                                 session['kodi_fileid_2'],
-                                 timing.unix_timestamp(),
-                                 plex_id)
-        session['written_resume'] = resume
+            written = fkt.update_playstate(mark_played,
+                                           session['viewCount'],
+                                           resume,
+                                           session['duration'],
+                                           session['kodi_fileid'],
+                                           session['kodi_fileid_2'],
+                                           timing.unix_timestamp(),
+                                           plex_id)
+        if written:
+            session['written_resume'] = resume
 
 
 def cache_artwork(plex_id, plex_type, kodi_id=None, kodi_type=None):

@@ -51,6 +51,8 @@ DISCOVER_MAINTENANCE_MESSAGE = "discover_cache_maintenance"
 
 CACHE_ENTRY_LIMIT = 24
 CACHE_MAX_SOURCE_RECORDS = 128
+# Plex JSON records (see read_json) are counted apart from the XML records
+CACHE_MAX_JSON_RECORDS = 128
 CACHE_MAX_RAW_BYTES = 512 * 1024
 CACHE_MAX_ENCODED_BYTES = 768 * 1024
 CACHE_L1_MAX_ENCODED_BYTES = 96 * 1024
@@ -1568,6 +1570,7 @@ def _sweep_static_locked():
     now = time()
     removed = 0
     source_records = []
+    json_records = []
     static_records = []
     for account_hash in _namespace_hashes():
         for directory_name in ("entries", "overlays"):
@@ -1599,16 +1602,21 @@ def _sweep_static_locked():
                 record_info = (last_accessed, size, filename)
                 static_records.append(record_info)
                 if directory_name == "entries":
-                    source_records.append(record_info)
+                    if record.get("kind") in JSON_CACHE_SECONDS:
+                        json_records.append(record_info)
+                    else:
+                        source_records.append(record_info)
 
-    for _, _, filename in sorted(source_records)[
-        : max(0, len(source_records) - CACHE_MAX_SOURCE_RECORDS)
-    ]:
-        if _safe_remove(filename):
-            removed += 1
-            static_records = [
-                record for record in static_records if record[2] != filename
-            ]
+    for records, limit in (
+        (source_records, CACHE_MAX_SOURCE_RECORDS),
+        (json_records, CACHE_MAX_JSON_RECORDS),
+    ):
+        for _, _, filename in sorted(records)[: max(0, len(records) - limit)]:
+            if _safe_remove(filename):
+                removed += 1
+                static_records = [
+                    record for record in static_records if record[2] != filename
+                ]
 
     total_size = sum(size for _, size, _ in static_records)
     for _, size, filename in sorted(static_records):

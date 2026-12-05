@@ -30,6 +30,9 @@ LOG = getLogger('PLEX.playstate')
 CACHE_SECONDS = 60
 # Plex items per PMS request
 FETCH_BATCH_SIZE = 50
+# A failed batch is asked for item by item. Give up after that many failures
+# in a row: the PMS is then unreachable, not missing one item
+FETCH_SINGLE_FAILURES = 3
 
 _STATES = {}  # {plex_id: (monotonic fetch time, playstate)}
 _LOCK = Lock()
@@ -56,6 +59,42 @@ def clear():
         _STATES.clear()
 
 
+def _request_states(batch):
+    """
+    Returns {plex_id: playstate} of the items of batch the PMS answered for.
+    If the PMS fails the batch (e.g. 404 as one item is gone), asks for each
+    item alone
+    """
+    xml = PF.playstate_metadata(batch)
+    if xml is not None or len(batch) == 1:
+        return _parse_states(xml)
+    fetched, failures = {}, 0
+    for plex_id in batch:
+        xml = PF.playstate_metadata([plex_id])
+        if xml == 401:
+            break
+        if xml is None:
+            failures += 1
+            if failures >= FETCH_SINGLE_FAILURES:
+                break
+            continue
+        failures = 0
+        fetched.update(_parse_states(xml))
+    return fetched
+
+
+def _parse_states(xml):
+    fetched = {}
+    if xml not in (None, 401):
+        for child in xml:
+            api = API(child)
+            fetched[api.plex_id] = (api.resume_point(),
+                                    api.runtime(),
+                                    api.viewcount(),
+                                    api.lastplayed())
+    return fetched
+
+
 def fetch_states(plex_ids, max_age=CACHE_SECONDS):
     """
     Fetches the playstates of the Plex items plex_ids from the PMS unless they
@@ -70,15 +109,7 @@ def fetch_states(plex_ids, max_age=CACHE_SECONDS):
     success = True
     for start in range(0, len(wanted), FETCH_BATCH_SIZE):
         batch = wanted[start:start + FETCH_BATCH_SIZE]
-        xml = PF.playstate_metadata(batch)
-        fetched = {}
-        if xml not in (None, 401):
-            for child in xml:
-                api = API(child)
-                fetched[api.plex_id] = (api.resume_point(),
-                                        api.runtime(),
-                                        api.viewcount(),
-                                        api.lastplayed())
+        fetched = _request_states(batch)
         with _LOCK:
             for plex_id in batch:
                 if plex_id in fetched:

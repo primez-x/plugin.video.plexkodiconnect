@@ -41,6 +41,8 @@ KODI_PLAYLIST_CHANGE_METHODS = frozenset((
     'Player.OnPlay',
     'Player.OnAVStart',
     'Player.OnStop',
+    # Shuffle and repeat change the order of the playlist
+    'Player.OnPropertyChanged',
 ))
 
 WAIT_BEFORE_INIT_STREAMS = 6
@@ -92,6 +94,8 @@ _PENDING_PLAYBACK_RESTORES = {}
 _PLAYBACK_RESTORE_LOCK = Lock()
 _NEXT_PLAYBACK_RESTORE_REVISION = 0
 _COMPLETED_UPNEXT_HANDOFFS = {}
+# True while a failed _clean_file_table may have left an obsolete file row
+_FILE_TABLE_DIRTY = False
 _PMS_PLAYSTATE_LOCK = Lock()
 _PMS_PLAYSTATE_REVISIONS = {}
 _PMS_PLAYSTATE_ITEM_LOCKS = {}
@@ -1195,9 +1199,9 @@ def _record_playstate(status, ended):
         gui_refresh.refresh_sidepanel_containers((
             (status['plex_id'], status['plex_type']),
         ))
-    if status.get('kodi_direct_path'):
+    if status.get('kodi_direct_path') and not _FILE_TABLE_DIRTY:
         # Kodi played its library file directly: it added no plugin:// file
-        # entry that needs to be cleaned up
+        # entry that needs to be cleaned up (unless an earlier cleanup failed)
         return
     task = backgroundthread.FunctionAsTask(_clean_file_table, None)
     backgroundthread.BGThreader.addTasksToFront([task])
@@ -1296,6 +1300,7 @@ def _clean_file_table():
     path plugin:// in the file table. This leads to all sorts of wierd behavior.
     This function tries for at most 5 seconds to clean the file table.
     """
+    global _FILE_TABLE_DIRTY
     LOG.debug('Start cleaning Kodi files table')
     if app.APP.monitor.waitForAbort(2):
         # PKC should exit
@@ -1307,8 +1312,11 @@ def _clean_file_table():
                 LOG.debug('Removing obsolete Kodi file_id %s', file_id)
                 kodidb.remove_file(file_id, remove_orphans=False)
     except utils.OperationalError:
+        # Try again after the next playback stop
+        _FILE_TABLE_DIRTY = True
         LOG.debug('Database was locked, unable to clean file table')
     else:
+        _FILE_TABLE_DIRTY = False
         LOG.debug('Done cleaning up Kodi file table')
 
 
