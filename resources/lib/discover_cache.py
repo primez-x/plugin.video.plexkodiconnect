@@ -12,10 +12,11 @@ per-card flash writes on the foreground navigation path.
 
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
-from collections import namedtuple
+from collections import namedtuple, OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
+from threading import Lock
 import json
 from logging import getLogger
 import os
@@ -60,6 +61,11 @@ CACHE_MAX_JSON_RECORDS = 128
 CACHE_MAX_RAW_BYTES = 512 * 1024
 CACHE_MAX_ENCODED_BYTES = 768 * 1024
 CACHE_L1_MAX_ENCODED_BYTES = 96 * 1024
+# Kodi reuses the Python interpreter of PKC listings (reuselanguageinvoker):
+# the decoded Home-window copies stay in memory, see _load_l1(). Bounded in
+# number and in their uncompressed XML size (32-bit boxes)
+L1_MEMORY_ENTRY_LIMIT = 8
+L1_MEMORY_RAW_BYTES = 1024 * 1024
 CACHE_MAX_DISK_BYTES = 128 * 1024 * 1024
 CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
 CACHE_TOUCH_INTERVAL_SECONDS = 60 * 60
@@ -379,6 +385,7 @@ def _index():
 
 
 def _clear_l1(key):
+    _l1_memory_forget(key)
     _window_clear(_payload_property(key))
     _window_clear(_updated_property(key))
 
@@ -415,7 +422,8 @@ def _encode_xmls(xmls, max_raw_bytes=CACHE_MAX_RAW_BYTES):
     return encoded if len(encoded) <= _max_encoded_bytes(max_raw_bytes) else None
 
 
-def _decode_xmls(encoded, max_raw_bytes=CACHE_MAX_RAW_BYTES):
+def _inflate(encoded, max_raw_bytes=CACHE_MAX_RAW_BYTES):
+    """The XML bytes of an encoded payload, or None"""
     if (
         not isinstance(encoded, str)
         or not encoded
@@ -434,14 +442,81 @@ def _decode_xmls(encoded, max_raw_bytes=CACHE_MAX_RAW_BYTES):
         ):
             return None
         raw += decompressor.flush()
-        if len(raw) > max_raw_bytes:
-            return None
+    except (BinasciiError, TypeError, ValueError, zlib.error):
+        return None
+    return raw if len(raw) <= max_raw_bytes else None
+
+
+def _parse_xmls(raw):
+    if raw is None:
+        return None
+    try:
         root = etree.fromstring(raw)
-    except (BinasciiError, TypeError, ValueError, zlib.error, etree.ParseError):
+    except etree.ParseError:
         return None
     if root.tag != CACHE_WRAPPER_TAG:
         return None
     return list(root)
+
+
+def _decode_xmls(encoded, max_raw_bytes=CACHE_MAX_RAW_BYTES):
+    return _parse_xmls(_inflate(encoded, max_raw_bytes))
+
+
+# {L1 key: (stored_at, xmls, raw XML bytes)} of this process, least recently
+# used first. Callers get deep copies: show_listing() changes the tree
+_L1_MEMORY = OrderedDict()
+# The account of the entries of _L1_MEMORY
+_L1_MEMORY_ACCOUNT = [None]
+_L1_MEMORY_LOCK = Lock()
+
+
+def _l1_memory_account(account_hash):
+    """Forgets every memory copy once another Plex account is active"""
+    with _L1_MEMORY_LOCK:
+        if _L1_MEMORY_ACCOUNT[0] != account_hash:
+            _L1_MEMORY.clear()
+            _L1_MEMORY_ACCOUNT[0] = account_hash
+
+
+def _l1_memory_get(key, stored_at):
+    """Copies of the decoded payload stored at stored_at, or None"""
+    with _L1_MEMORY_LOCK:
+        entry = _L1_MEMORY.get(key)
+        if entry is None:
+            return None
+        if entry[0] != stored_at:
+            # Another payload is stored now
+            del _L1_MEMORY[key]
+            return None
+        _L1_MEMORY.move_to_end(key)
+        return [deepcopy(xml) for xml in entry[1]]
+
+
+def _l1_memory_put(key, stored_at, xmls, size, account_hash):
+    with _L1_MEMORY_LOCK:
+        if _L1_MEMORY_ACCOUNT[0] != account_hash:
+            # The account changed while the payload was decoded
+            return
+        _L1_MEMORY.pop(key, None)
+        if size > L1_MEMORY_RAW_BYTES:
+            return
+        _L1_MEMORY[key] = (stored_at, xmls, size)
+        total = sum(entry[2] for entry in _L1_MEMORY.values())
+        while (
+            len(_L1_MEMORY) > L1_MEMORY_ENTRY_LIMIT
+            or total > L1_MEMORY_RAW_BYTES
+        ):
+            total -= _L1_MEMORY.popitem(last=False)[1][2]
+
+
+def _l1_memory_forget(key=None):
+    """Forgets the memory copy of key, or every memory copy"""
+    with _L1_MEMORY_LOCK:
+        if key is None:
+            _L1_MEMORY.clear()
+        else:
+            _L1_MEMORY.pop(key, None)
 
 
 def _l1_stored_at(url, account_hash=None):
@@ -456,15 +531,31 @@ def _l1_stored_at(url, account_hash=None):
 
 
 def _load_l1(url, account_hash=None):
+    """
+    The Home-window copy (stored_at, xmls) of url, or (None, None). A copy
+    decoded earlier in this process is answered from memory while the
+    window holds the same payload: only the small timestamp is read
+    """
+    account_hash = active_account_hash() if account_hash is None else account_hash
+    # Never answer with the data of the previous Plex user
+    _l1_memory_account(account_hash)
     key = _l1_key(url, account_hash)
     stored_at = _l1_stored_at(url, account_hash)
     if key is None or stored_at is None:
+        if key is not None:
+            # E.g. another PKC process cleared the window copy
+            _l1_memory_forget(key)
         return None, None
-    xmls = _decode_xmls(_window_get(_payload_property(key)))
+    xmls = _l1_memory_get(key, stored_at)
+    if xmls is not None:
+        return stored_at, xmls
+    raw = _inflate(_window_get(_payload_property(key)))
+    xmls = _parse_xmls(raw)
     if xmls is None:
         _clear_l1(key)
         return None, None
-    return stored_at, xmls
+    _l1_memory_put(key, stored_at, xmls, len(raw), account_hash)
+    return stored_at, [deepcopy(xml) for xml in xmls]
 
 
 def _store_l1(url, xmls, stored_at=None, account_hash=None, encoded=None):
@@ -474,6 +565,8 @@ def _store_l1(url, xmls, stored_at=None, account_hash=None, encoded=None):
         encoded = _encode_xmls(xmls)
     if key is None or encoded is None or len(encoded) > CACHE_L1_MAX_ENCODED_BYTES:
         return False
+    # A new payload may have the stored_at of the memory copy
+    _l1_memory_forget(key)
     if not _window_set(_payload_property(key), encoded):
         return False
     _window_set(_updated_property(key), str(stored_at or time()))
@@ -1708,3 +1801,4 @@ def invalidate():
     for key in _index():
         _clear_l1(key)
     _window_clear(CACHE_INDEX)
+    _l1_memory_forget()

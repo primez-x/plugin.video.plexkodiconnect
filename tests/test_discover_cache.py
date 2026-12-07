@@ -434,6 +434,142 @@ class DiscoverCacheTests(unittest.TestCase):
             listing = cache.listing_hints()
             self.assertEqual(cache.watchlist_hint("item", "absent", listing), "absent")
 
+    def count_decodes(self, cache):
+        """Counts base64 and zlib decodes of window or record payloads"""
+        decodes = []
+        inflate = cache._inflate
+
+        def counted(*args, **kwargs):
+            decodes.append(True)
+            return inflate(*args, **kwargs)
+        cache._inflate = counted
+        return decodes
+
+    def test_second_hit_in_one_process_skips_the_window_payload(self):
+        # Kodi reuses the plugin's Python interpreter: the decoded hub of the
+        # last listing is still in memory
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(self._put_xml(cache))
+            decodes = self.count_decodes(cache)
+            payload_reads = []
+            window = cache.utils.window
+
+            def counted_window(key, value=None, clear=False):
+                if key.endswith(cache.CACHE_PAYLOAD_SUFFIX) and value is None \
+                        and not clear:
+                    payload_reads.append(key)
+                return window(key, value=value, clear=clear)
+            cache.utils.window = counted_window
+
+            first = cache.read_xml(self.URL, "hub")
+            second = cache.read_xml(self.URL, "hub")
+
+            self.assertEqual(first[0], cache.CACHE_FRESH)
+            self.assertEqual(second[0], cache.CACHE_FRESH)
+            self.assertEqual(second[1][0][0].get("ratingKey"), "item")
+            # No 96 KB window copy, base64, zlib or XML parse again
+            self.assertEqual(len(decodes), 1)
+            self.assertEqual(len(payload_reads), 1)
+
+    def test_listing_changes_to_a_hit_do_not_reach_the_next_hit(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(cache.put_xml(
+                self.URL, [provider_xml(("one", "One"), ("two", "Two"))], "hub"))
+
+            _, xmls = cache.read_xml(self.URL, "hub")
+            # e.g. show_listing() removes entries of the tree
+            xmls[0].remove(xmls[0][0])
+            xmls[0].set("changed", "true")
+            _, again = cache.read_xml(self.URL, "hub")
+
+            self.assertEqual([child.get("ratingKey") for child in again[0]],
+                             ["one", "two"])
+            self.assertIsNone(again[0].get("changed"))
+
+    def test_a_payload_stored_in_the_same_second_is_picked_up(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(cache.put_xml(
+                self.URL, [provider_xml(("old", "Old"))], "hub"))
+            cache.read_xml(self.URL, "hub")
+            self.assertTrue(cache.put_xml(
+                self.URL, [provider_xml(("new", "New"))], "hub"))
+
+            self.assertEqual(
+                cache.read_xml(self.URL, "hub")[1][0][0].get("ratingKey"), "new")
+
+    def test_a_payload_another_process_stored_is_picked_up(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(cache.put_xml(
+                self.URL, [provider_xml(("old", "Old"))], "hub"))
+            self.assertEqual(
+                cache.read_xml(self.URL, "hub")[1][0][0].get("ratingKey"), "old")
+
+            # The PKC service refreshes the hub
+            service, _ = load_cache(profile, properties)
+            service.time = lambda: 200.0
+            self.assertTrue(service.put_xml(
+                self.URL, [provider_xml(("new", "New"))], "hub"))
+            cache.time = lambda: 201.0
+
+            self.assertEqual(
+                cache.read_xml(self.URL, "hub")[1][0][0].get("ratingKey"), "new")
+
+    def test_a_cleared_window_copy_is_not_answered_from_memory(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(self._put_xml(cache))
+            self.assertEqual(cache.read_xml(self.URL, "hub")[0], cache.CACHE_FRESH)
+
+            # Another PKC process drops the hub, window copy and record
+            service, _ = load_cache(profile, properties)
+            service.time = lambda: 100.0
+            self.assertTrue(service.drop_xml(self.URL))
+
+            self.assertEqual(cache.read_xml(self.URL, "hub"), (cache.CACHE_MISS, None))
+
+    def test_clear_and_account_switch_empty_the_memory_copies(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(self._put_xml(cache))
+            cache.read_xml(self.URL, "hub")
+            self.assertEqual(len(cache._L1_MEMORY), 1)
+
+            cache.invalidate()
+            self.assertEqual(len(cache._L1_MEMORY), 0)
+
+            cache.read_xml(self.URL, "hub")
+            cache.read_xml(self.URL, "hub")
+            self.assertEqual(len(cache._L1_MEMORY), 1)
+            properties["plex_token"] = "account-two"
+            # Never the hub of the previous Plex user
+            self.assertEqual(cache.read_xml(self.URL, "hub"), (cache.CACHE_MISS, None))
+            self.assertEqual(len(cache._L1_MEMORY), 0)
+
+    def test_memory_copies_are_bounded(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            urls = [self.URL + "&page=%s" % number for number in range(12)]
+            for url in urls:
+                self.assertTrue(cache.put_xml(url, [provider_xml()], "hub"))
+                cache.read_xml(url, "hub")
+
+            self.assertLessEqual(len(cache._L1_MEMORY),
+                                 cache.L1_MEMORY_ENTRY_LIMIT)
+            self.assertLessEqual(
+                sum(entry[2] for entry in cache._L1_MEMORY.values()),
+                cache.L1_MEMORY_RAW_BYTES)
+
     def test_claimed_refresh_can_receive_one_dirty_requeue(self):
         with tempfile.TemporaryDirectory() as profile:
             cache, _ = load_cache(profile)
