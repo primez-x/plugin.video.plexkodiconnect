@@ -321,6 +321,7 @@ def build_cards(records, source, online=False, account_hash=None):
     from . import discover_cache, entrypoint, watchlist
     by_key = {str(r.get('ratingKey')): r for r in records}
     cards = []
+    listing = discover_cache.listing_hints(account_hash)
     for _, item, folder in entrypoint._discover_cards(metadata(records), source, account_hash=account_hash):
         props = item.setdefault('extraproperties', {})
         key = props['ratingKey']
@@ -330,7 +331,8 @@ def build_cards(records, source, online=False, account_hash=None):
         local = bool(item.get('movieid') or item.get('tvshowid') or props.get('DBID'))
         if online and local:
             continue
-        hint = discover_cache.watchlist_hint(key, watchlist.provider_state_hint(record.get('userState')))
+        hint = discover_cache.watchlist_hint(
+            key, watchlist.provider_state_hint(record.get('userState')), listing)
         if hint:
             props['PlexWatchlistHint'] = hint
         item.setdefault('art', {}).update(artwork(record))

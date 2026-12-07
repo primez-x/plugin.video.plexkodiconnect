@@ -1,13 +1,53 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+from contextlib import contextmanager
 from logging import getLogger
 from ntpath import dirname
+import sqlite3
 
 from ..plex_db import PlexDB, PLEXDB_LOCK
 from ..kodi_db import KodiVideoDB, KODIDB_LOCK
 from .. import db, timing, app
 
 LOG = getLogger('PLEX.itemtypes.common')
+
+
+class ItemRollbackError(RuntimeError):
+    """
+    The writes of a failed item could not be undone: end the whole DB
+    context without a commit. Callers that skip a failed item must not
+    catch this error
+    """
+
+
+def _savepoint_lost(err):
+    return 'no such savepoint' in str(err)
+
+
+def _release_savepoint(conn):
+    try:
+        conn.execute('RELEASE pkc_item')
+    except sqlite3.OperationalError as err:
+        if not _savepoint_lost(err):
+            raise
+        # db.catch_operationalerrors committed and began a new transaction.
+        # The item's writes are in the new transaction
+
+
+def _rollback_to_savepoint(conn):
+    try:
+        conn.execute('ROLLBACK TO pkc_item')
+    except sqlite3.OperationalError as err:
+        if not _savepoint_lost(err):
+            raise
+        # db.catch_operationalerrors committed and began a new transaction
+        # after "database is locked". SQLite raises that error only before
+        # the first write of a transaction, so the commit stored no writes,
+        # and the new transaction holds only writes of this item
+        conn.rollback()
+        conn.execute('BEGIN')
+        return
+    conn.execute('RELEASE pkc_item')
 
 # Note: always use same order of URL arguments, NOT urlencode:
 #   plex_id=<plex_id>&plex_type=<plex_type>&mode=play
@@ -111,6 +151,40 @@ class ItemBase(object):
                 PLEXDB_LOCK.release()
                 KODIDB_LOCK.release()
             self.kodidb.finish_artwork_deletions(committed)
+
+    @contextmanager
+    def item_savepoint(self):
+        """
+        Use for each item if one context writes several items. If the block
+        raises, undoes the writes of the block only and re-raises: the other
+        items of the context are still committed
+        """
+        artconn = self.kodidb.artconn
+        conns = [conn for conn in (self.plexconn, self.kodiconn, artconn)
+                 if conn]
+        # Thumbnails to delete once the context committed
+        artwork_to_delete = set(self.kodidb._artwork_to_delete)
+        for conn in conns:
+            conn.execute('SAVEPOINT pkc_item')
+        try:
+            yield
+        except BaseException as err:
+            try:
+                # Undo the item in the Plex and the Kodi DBs alike
+                for conn in conns:
+                    _rollback_to_savepoint(conn)
+                if artconn is None and self.kodidb.artconn is not None:
+                    # This item opened Textures.db: the transaction holds
+                    # only the writes of this item
+                    self.kodidb.artconn.rollback()
+                    self.kodidb.artconn.execute('BEGIN')
+            except Exception as rollback_err:
+                raise ItemRollbackError(
+                    'Could not undo a failed item: %s' % rollback_err) from err
+            self.kodidb._artwork_to_delete = artwork_to_delete
+            raise
+        for conn in conns:
+            _release_savepoint(conn)
 
     def commit(self):
         self.plexconn.commit()

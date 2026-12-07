@@ -501,7 +501,8 @@ def GetPlexMetadata(key, reraise=False):
     arguments = {
         'checkFiles': 0,
         'includeExtras': 1,         # Trailers and Extras => Extras
-        'includeReviews': 1,
+        # PKC reads no reviews of the PMS (but of Plex Discover)
+        'includeReviews': 0,
         'includeRelated': 0,        # Similar movies => Video -> Related
         'skipRefresh': 1,
         'includeMarkers': 1,        # e.g. start + stop of intros

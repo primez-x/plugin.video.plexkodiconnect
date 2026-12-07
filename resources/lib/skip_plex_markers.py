@@ -423,19 +423,34 @@ def _schedule_next_check(progress, prepared_markers, active_marker):
 
 
 def check():
+    """
+    Called by the service main loop, which also receives Kodi's
+    notifications: never waits for the playqueue lock. The playback event
+    thread holds the lock while a playback starts or stops, and possibly
+    while the thread waits for the PMS. Then the next call checks again.
+    """
     now = time.monotonic()
     if now < _RUNTIME['next_check_at']:
         return _RUNTIME['last_result']
+    if not app.APP.lock_playqueues.acquire(False):
+        return _RUNTIME['last_result']
+    try:
+        # Keep the lock: a playback start or stop must not reset the marker
+        # state while this check writes the state
+        return _check(now)
+    finally:
+        app.APP.lock_playqueues.release()
 
-    with app.APP.lock_playqueues:
-        if len(app.PLAYSTATE.active_players) != 1:
-            _RUNTIME['last_result'] = False
-            _RUNTIME['countdown_visible'] = False
-            _RUNTIME['next_check_at'] = float('inf')
-            return False
-        playerid = list(app.PLAYSTATE.active_players)[0]
-        markers = app.PLAYSTATE.player_states[playerid]['markers']
-        markers_hidden = app.PLAYSTATE.player_states[playerid]['markers_hidden']
+
+def _check(now):
+    if len(app.PLAYSTATE.active_players) != 1:
+        _RUNTIME['last_result'] = False
+        _RUNTIME['countdown_visible'] = False
+        _RUNTIME['next_check_at'] = float('inf')
+        return False
+    playerid = list(app.PLAYSTATE.active_players)[0]
+    markers = app.PLAYSTATE.player_states[playerid]['markers']
+    markers_hidden = app.PLAYSTATE.player_states[playerid]['markers_hidden']
     if not markers:
         _RUNTIME['last_result'] = False
         _RUNTIME['countdown_visible'] = False

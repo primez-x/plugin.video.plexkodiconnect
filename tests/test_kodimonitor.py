@@ -5,7 +5,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 
@@ -2360,6 +2360,206 @@ class KodiMonitorTests(unittest.TestCase):
 
         self.assertEqual(xbmc.commands, ['Container.Refresh'])
         self.assertEqual(kodimonitor.gui_refresh.calls, [])
+
+
+class PlaybackEventThreadTests(unittest.TestCase):
+    """
+    Kodi calls onNotification on the service thread. Playback notifications
+    must not wait there for the PMS or the databases, and must still be
+    handled in the order Kodi sent them.
+    """
+    def setUp(self):
+        kodimonitor, xbmc, json_rpc, _ = load_kodimonitor()
+        self.kodimonitor = kodimonitor
+        xbmc.getCondVisibility = lambda condition: False
+        kodimonitor.utils.cached_setting = lambda setting_id: 'false'
+        kodimonitor.v.KODI_VIDEO_PLAYER_ID = 99
+        kodimonitor.v.PLAYBACK_METHOD_DIRECT_PATH = 0
+        kodimonitor.app.APP.player = SimpleNamespace(
+            isExternalPlayer=lambda: 0)
+        kodimonitor.app.APP.lock_playqueues = RLock()
+        kodimonitor.app.PLAYSTATE.item = None
+        kodimonitor.app.PLAYSTATE.active_players = set()
+        kodimonitor.app.PLAYSTATE.player_states = {1: {'playmethod': None}}
+        kodimonitor.app.PLAYQUEUES = {1: SimpleNamespace(
+            items=[], kodi_playlist_playback=False, id=None)}
+        json_rpc.get_player_props = \
+            lambda playerid: {'position': 0, 'playlistid': -1}
+        # Kodi names no library id for a widget direct path playback
+        json_rpc.get_item = lambda playerid: {
+            'id': 8951, 'type': 'episode', 'file': '/tv/e1.mkv'}
+        self.events = []
+        events = self.events
+
+        class FakePlexDB(object):
+            def __init__(self, lock=True):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def item_by_kodi_id(self, kodi_id, kodi_type):
+                events.append(('plex db', kodi_id, kodi_type))
+                return {'plex_id': 16391, 'plex_type': 'episode',
+                        'kodi_id': kodi_id, 'kodi_type': kodi_type}
+
+        kodimonitor.PlexDB = FakePlexDB
+        # A slow PMS: POST /playQueues answers once the test allows the answer
+        self.pms_answers = Event()
+        self.pms_asked = Event()
+
+        def init_plex_playqueue(playqueue, plex_id=None, kodi_item=None,
+                                plex_type=None):
+            events.append(('pms', plex_id, plex_type, kodi_item))
+            self.pms_asked.set()
+            self.assertTrue(self.pms_answers.wait(5))
+            return SimpleNamespace(
+                kodi_id=kodi_item['id'], kodi_type=kodi_item['type'],
+                plex_id=plex_id, plex_type=plex_type, playmethod=None,
+                playcount=0, playerid=None, file=kodi_item['file'])
+        kodimonitor.PL.init_plex_playqueue = init_plex_playqueue
+        kodimonitor.PL.PlaylistError = Exception
+        kodimonitor.exceptions.PlaylistError = Exception
+        kodimonitor._record_playstate = lambda status, ended: events.append(
+            ('record', status['plex_id'], status['plex_type'], ended))
+        kodimonitor._videolibrary_onupdate = lambda data: events.append(
+            ('update', data['id'], kodimonitor.app.PLAYSTATE.item))
+        self.monitor = kodimonitor.KodiMonitor()
+
+    def tearDown(self):
+        self.pms_answers.set()
+        self.monitor.playback_events.shutdown(timeout=5)
+
+    def notify(self, method, data):
+        """Calls onNotification like Kodi; fails if the call blocks"""
+        caller = Thread(target=self.monitor.onNotification,
+                        args=('xbmc', method, data))
+        caller.start()
+        caller.join(1.0)
+        self.assertFalse(caller.is_alive(),
+                         '%s blocked the notification callback' % method)
+
+    def test_slow_pms_does_not_block_the_notification_callback(self):
+        self.notify('Player.OnPlay', '{"item": {"type": "episode"}, '
+                                     '"player": {"playerid": 1, "speed": 1}}')
+        self.notify('VideoLibrary.OnUpdate', '{"id": 8951, "type": "episode"}')
+        self.notify('Player.OnStop', '{"end": true, '
+                                     '"item": {"type": "episode"}}')
+        # Nothing after the playback start ran while the PMS was busy
+        self.assertTrue(self.pms_asked.wait(5))
+        self.assertEqual(self.events[-1][0], 'pms')
+
+        self.pms_answers.set()
+        self.monitor.playback_events.join()
+
+        playing = self.events[2][2]
+        self.assertEqual(self.events, [
+            ('plex db', 8951, 'episode'),
+            # Only the one Plex DB lookup: the PMS request gets the type
+            ('pms', 16391, 'episode',
+             {'id': 8951, 'type': 'episode', 'file': '/tv/e1.mkv'}),
+            # The library update after the start still sees the playing item
+            ('update', 8951, playing),
+            # The stop after the start records the playstate of the item
+            ('record', 16391, 'episode', True),
+        ])
+        self.assertEqual(playing.plex_id, 16391)
+        self.assertIsNone(self.kodimonitor.app.PLAYSTATE.item)
+        self.assertEqual(self.kodimonitor.app.PLAYSTATE.active_players, set())
+
+    def test_notifications_are_handled_in_arrival_order(self):
+        handled = []
+        self.monitor.playback_events = self.kodimonitor.PlaybackEvents(
+            lambda method, data: handled.append((method, data['n'])))
+        methods = ['Player.OnPlay', 'Player.OnAVChange', 'Player.OnStop',
+                   'VideoLibrary.OnUpdate', 'Playlist.OnClear',
+                   'Playlist.OnAdd'] * 50
+        for number, method in enumerate(methods):
+            self.monitor.onNotification('xbmc', method, '{"n": %s}' % number)
+        self.monitor.playback_events.join()
+
+        self.assertEqual(handled, list(zip(methods, range(len(methods)))))
+
+    def test_failed_notification_does_not_stop_the_later_ones(self):
+        handled = []
+
+        def handle(method, data):
+            if method == 'Player.OnPlay':
+                raise KeyError('broken')
+            handled.append(method)
+        self.monitor.playback_events = self.kodimonitor.PlaybackEvents(handle)
+        with self.assertLogs('PLEX.kodimonitor', level='ERROR'):
+            self.monitor.onNotification('xbmc', 'Player.OnPlay', '{}')
+            self.monitor.onNotification('xbmc', 'Player.OnStop', '{}')
+            self.monitor.playback_events.join()
+
+        self.assertEqual(handled, ['Player.OnStop'])
+
+    def test_shutdown_skips_to_the_queued_stops_within_kodis_limit(self):
+        # Kodi kills a script that does not stop within 5 s of the abort
+        # request (PythonInvoker.cpp PYTHON_SCRIPT_TIMEOUT)
+        self.assertLessEqual(
+            self.kodimonitor.PLAYBACK_EVENTS_SHUTDOWN_SECONDS, 3)
+        handled = []
+        busy = Event()
+        release = Event()
+
+        def handle(method, data):
+            if method == 'Player.OnAVChange':
+                busy.set()
+                release.wait(5)
+            handled.append((method, data))
+        events = self.kodimonitor.PlaybackEvents(handle)
+        events.put('Player.OnAVChange', {})
+        self.assertTrue(busy.wait(5))
+        events.put('Player.OnStop', {'end': False, 'n': 1})
+        events.put('VideoLibrary.OnUpdate', {'id': 5})
+        events.put('Player.OnPlay', {'n': 2})
+        events.put('Player.OnStop', {'end': True, 'n': 3})
+        stopper = Thread(target=events.shutdown, kwargs={'timeout': 5})
+        stopper.start()
+        release.set()
+        stopper.join(5)
+
+        self.assertEqual([method for method, _ in handled], [
+            'Player.OnAVChange', 'Player.OnStop', 'Player.OnStop'])
+        # The first stop belongs to the playback PKC knows: recorded
+        self.assertNotIn('pkc_stale', handled[1][1])
+        # The playback of the dropped start is unknown to PKC: never record
+        # the previous playback's state for the second stop
+        self.assertTrue(handled[2][1]['pkc_stale'])
+
+    def test_stop_after_a_dropped_start_does_not_record(self):
+        recorded = []
+        self.kodimonitor._record_playstate = \
+            lambda status, ended: recorded.append(status)
+        self.kodimonitor.app.PLAYSTATE.active_players = {1}
+        self.kodimonitor.app.PLAYSTATE.player_states = {
+            1: {'playmethod': None, 'plex_id': 16390}}
+        self.kodimonitor.app.PLAYSTATE.template = {'playmethod': None}
+
+        self.monitor._process_playback_event(
+            'Player.OnStop', {'end': True, 'pkc_stale': True})
+
+        self.assertEqual(recorded, [])
+        self.assertEqual(self.kodimonitor.app.PLAYSTATE.active_players, set())
+
+    def test_shutdown_handles_the_queued_stop_first(self):
+        self.notify('Player.OnPlay', '{"item": {"type": "episode"}, '
+                                     '"player": {"playerid": 1, "speed": 1}}')
+        self.notify('Player.OnStop', '{"end": false}')
+        # The playback start is in progress, not queued
+        self.assertTrue(self.pms_asked.wait(5))
+        self.pms_answers.set()
+        self.monitor.playback_events.shutdown(timeout=5)
+
+        self.assertEqual(self.events[-1], ('record', 16391, 'episode', False))
+        # Notifications after the shutdown are dropped
+        self.monitor.onNotification('xbmc', 'Player.OnStop', '{}')
+        self.assertEqual(self.events[-1], ('record', 16391, 'episode', False))
 
 
 if __name__ == '__main__':

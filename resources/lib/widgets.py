@@ -101,7 +101,7 @@ def _kodi_item_details(api):
     return item
 
 
-def generate_item(api):
+def generate_item(api, account_hash=None):
     """
     Meant to be consumed by metadatautils.kodidb.prepare_listitem(), and then
     subsequently by metadatautils.kodidb.create_listitem()
@@ -111,12 +111,15 @@ def generate_item(api):
         listitem.setProperty('resumetime', str(userdata['Resume']))
 
     The key 'file' needs to be set later with the item's path
+
+    A listing passes account_hash, the PKC.Account.Hash window property read
+    once for all items of the listing
     """
     try:
         if api.tag in ('Directory', 'Playlist', 'Hub'):
             return _generate_folder(api)
         else:
-            return _generate_content(api)
+            return _generate_content(api, account_hash)
     except Exception:
         # Usefull to catch everything here since we're using threadpool
         LOG.error('xml that caused the crash: "%s": %s',
@@ -172,7 +175,7 @@ def _generate_folder(api):
         }
 
 
-def _generate_content(api):
+def _generate_content(api, account_hash=None):
     plex_type = api.plex_type
     if api.kodi_id:
         # Item is synched to the Kodi db - let's use that info
@@ -299,7 +302,8 @@ def _generate_content(api):
         if guid:
             item.setdefault('uniqueid', {})['plex'] = guid
         props = item.setdefault('extraproperties', {})
-        account_hash = utils.window('PKC.Account.Hash')
+        if account_hash is None:
+            account_hash = utils.window('PKC.Account.Hash')
         if account_hash:
             props['PlexMembershipAccount'] = account_hash
         rating = api.rating()

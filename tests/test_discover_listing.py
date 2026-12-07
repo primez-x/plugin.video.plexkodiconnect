@@ -112,7 +112,9 @@ def load_entrypoint():
     cache.put_xml = lambda *args, **kwargs: True
     cache.enqueue_refresh = lambda *args, **kwargs: True
     cache.source_is_current = lambda *args, **kwargs: True
-    cache.watchlist_hint = lambda rating_key, fallback=None: fallback
+    cache.watchlist_hint = lambda rating_key, fallback=None, listing=None: fallback
+    cache.listing_hints = lambda account_hash=None: types.SimpleNamespace(
+        account_hash=account_hash or cache.active_account_hash())
 
     class API(object):
         def __init__(self, xml):
@@ -135,7 +137,7 @@ def load_entrypoint():
     modules["resources.lib.library_sync.nodes"].NODE_TYPES = {}
 
     widgets = modules["resources.lib.widgets"]
-    widgets.generate_item = lambda api: {
+    widgets.generate_item = lambda api, account_hash=None: {
         "title": api.xml.get("title"),
         "label": api.xml.get("title"),
         "type": api.plex_type,
@@ -454,7 +456,7 @@ class DiscoverListingTests(unittest.TestCase):
 
         entrypoint.API = WatchlistAPI
         entrypoint.mass_api = mass_api
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             "title": api.xml.get("title"),
             "label": api.xml.get("title"),
             "type": api.plex_type,
@@ -539,7 +541,7 @@ class DiscoverListingTests(unittest.TestCase):
             return [entrypoint.API(child) for child in metadata]
 
         entrypoint.mass_api = mass_api
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             "title": api.xml.get("title"),
             "label": api.xml.get("title"),
             "type": api.plex_type,
@@ -684,7 +686,7 @@ class DiscoverListingTests(unittest.TestCase):
             return [entrypoint.API(child) for child in metadata]
 
         entrypoint.mass_api = mass_api
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             "title": api.xml.get("title"),
             "label": api.xml.get("title"),
             "type": api.plex_type,
@@ -768,7 +770,7 @@ class DiscoverListingTests(unittest.TestCase):
             self.fail("a GUID-resolved local item must not fall back to provider-only")
 
         entrypoint.mass_api = mass_api
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             "title": api.xml.get("title"),
             "label": api.xml.get("title"),
             "type": api.plex_type,
@@ -843,7 +845,7 @@ class DiscoverListingTests(unittest.TestCase):
             return [LocalAPI(local_xml)]
 
         entrypoint.mass_api = mass_api
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             "title": api.xml.get("title"),
             "label": api.xml.get("title"),
             "type": api.plex_type,

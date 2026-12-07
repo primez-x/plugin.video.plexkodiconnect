@@ -21,6 +21,10 @@ if common.PLAYLIST_SYNC_ENABLED:
 LOG = getLogger('PLEX.sync.full_sync')
 DELETION_BATCH_SIZE = 250
 PLAYSTATE_BATCH_SIZE = 5000
+# Seconds a playstate batch may keep the Plex and Kodi DB locks. Then the
+# batch is committed and the locks are released. Other writers (e.g. the
+# playstate of a playback Kodi just stopped) wait at most about this long
+DB_LOCK_HOLD_SECONDS = 0.25
 # Seconds to pause after releasing the DB locks between batches so threads
 # waiting for them (e.g. Kodi playstate callbacks) can get a turn
 DB_LOCK_YIELD_SECONDS = 0.01
@@ -185,38 +189,57 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
             batch, finished = self._next_playstate_batch(section)
             if not batch:
                 break
-            with section.context(self.current_time) as context:
-                if section.plex_type == v.PLEX_TYPE_EPISODE:
-                    # Episodes not sharing their Kodi file need no lookup of
-                    # the others, see playstate.merged()
-                    context.shared_file_ids = context.plexdb.shared_file_ids()
-                for xml in batch:
-                    section.count += 1
-                    plex_id = int(xml.attrib['ratingKey'])
-                    if skip_seen and plex_id in seen:
-                        # Already handled by the fast "watched" pass in
-                        # this same sync
-                        pass
-                    elif not context.update_userdata(xml, section.plex_type):
-                        # Somehow did not sync this item yet
-                        self.changed = True
-                        # The new item might share a Kodi file with another
-                        # item of this batch: look the files up from now on
-                        context.shared_file_ids = None
-                        context.add_update(xml,
-                                           section_name=section.name,
-                                           section_id=section.section_id)
-                    elif getattr(context, 'userdata_changed', True):
-                        # A playstate or user rating in the Kodi DB changed
-                        self.changed = True
-                    seen.add(plex_id)
-                    for attribute, parent_ids in parents:
-                        parent_id = xml.get(attribute)
-                        if parent_id:
-                            parent_ids.add(int(parent_id))
-                    self.update_progressbar(section, '', section.count - 1)
+            written = self._write_playstates(section, batch, 0, skip_seen,
+                                             seen, parents)
+            while written < len(batch):
+                self.sleep(DB_LOCK_YIELD_SECONDS)
+                written = self._write_playstates(section, batch, written,
+                                                 skip_seen, seen, parents)
             if not finished:
                 self.sleep(DB_LOCK_YIELD_SECONDS)
+
+    def _write_playstates(self, section, batch, start, skip_seen, seen,
+                          parents):
+        """
+        Writes the playstates of the xmls batch[start:] while holding the DB
+        locks for at most about DB_LOCK_HOLD_SECONDS. Returns the index of the
+        first xml not written yet
+        """
+        with section.context(self.current_time) as context:
+            locked_at = monotonic()
+            if section.plex_type == v.PLEX_TYPE_EPISODE:
+                # Episodes not sharing their Kodi file need no lookup of
+                # the others, see playstate.merged()
+                context.shared_file_ids = context.plexdb.shared_file_ids()
+            for index in range(start, len(batch)):
+                xml = batch[index]
+                section.count += 1
+                plex_id = int(xml.attrib['ratingKey'])
+                if skip_seen and plex_id in seen:
+                    # Already handled by the fast "watched" pass in
+                    # this same sync
+                    pass
+                elif not context.update_userdata(xml, section.plex_type):
+                    # Somehow did not sync this item yet
+                    self.changed = True
+                    # The new item might share a Kodi file with another
+                    # item of this batch: look the files up from now on
+                    context.shared_file_ids = None
+                    context.add_update(xml,
+                                       section_name=section.name,
+                                       section_id=section.section_id)
+                elif getattr(context, 'userdata_changed', True):
+                    # A playstate or user rating in the Kodi DB changed
+                    self.changed = True
+                seen.add(plex_id)
+                for attribute, parent_ids in parents:
+                    parent_id = xml.get(attribute)
+                    if parent_id:
+                        parent_ids.add(int(parent_id))
+                self.update_progressbar(section, '', section.count - 1)
+                if monotonic() - locked_at >= DB_LOCK_HOLD_SECONDS:
+                    return index + 1
+        return len(batch)
 
     def threaded_get_generators(self, kinds, section_queue, items):
         """
@@ -393,13 +416,14 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
             stale = None
             while stale is None or stale:
                 with context(self.current_time) as ctx:
+                    locked_at = monotonic()
                     if stale is None:
                         stale = [plex_id for plex_id
                                  in ctx.plexdb.plex_ids(plex_type)
                                  if plex_id not in seen]
                     batch = stale[:DELETION_BATCH_SIZE]
                     del stale[:DELETION_BATCH_SIZE]
-                    for plex_id in batch:
+                    for index, plex_id in enumerate(batch):
                         if self.should_cancel():
                             return
                         if not ctx.plexdb.is_recorded(plex_id, plex_type):
@@ -409,6 +433,10 @@ class FullSync(common.LibrarySyncMixin, bg.KillableThread):
                         ctx.remove(plex_id, plex_type)
                         deleted += 1
                         self.update_deletion_progress(plex_type, deleted)
+                        if monotonic() - locked_at >= DB_LOCK_HOLD_SECONDS:
+                            # Commit and let other writers in first
+                            stale[:0] = batch[index + 1:]
+                            break
                 if stale:
                     self.sleep(DB_LOCK_YIELD_SECONDS)
         LOG.debug('Done looking for items to delete')

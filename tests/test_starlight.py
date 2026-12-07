@@ -94,7 +94,7 @@ class StarlightTests(unittest.TestCase):
             return [LocalAPI(record) for record in records]
 
         entrypoint.mass_api = resolve
-        entrypoint.widgets.generate_item = lambda api: {
+        entrypoint.widgets.generate_item = lambda api, account_hash=None: {
             'title': api.xml.get('title'), 'type': api.plex_type,
             'file': 'plugin://plugin.video.plexkodiconnect.movies/?plex_id=9&mode=play',
             'extraproperties': {'DBID': '42'}}

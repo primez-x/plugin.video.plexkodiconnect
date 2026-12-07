@@ -697,10 +697,15 @@ def update_playlist_from_PMS(playlist, playlist_id=None, xml=None):
             playlist.items.append(playlist_item)
 
 
-def init_plex_playqueue(playlist, plex_id=None, kodi_item=None):
+def init_plex_playqueue(playlist, plex_id=None, kodi_item=None,
+                        plex_type=None):
     """
     Initializes the Plex side without changing the Kodi playlists
     WILL ALSO UPDATE OUR PLAYLISTS.
+
+    Pass plex_type only if plex_id is a synced item of the Plex DB: the Plex
+    DB is then not asked again. Pass the Kodi id and type of the item in
+    kodi_item to skip their lookup as well.
 
     Returns the first PKC playlist item or raises PlaylistError
     """
@@ -709,7 +714,11 @@ def init_plex_playqueue(playlist, plex_id=None, kodi_item=None):
     verify_kodi_item(plex_id, kodi_item)
     playlist.clear(kodi=False)
     try:
-        if plex_id:
+        if plex_id and plex_type:
+            item = PlaylistItem()
+            item.plex_id = plex_id
+            item.plex_type = plex_type
+        elif plex_id:
             item = playlist_item_from_plex(plex_id)
         else:
             item = playlist_item_from_kodi(kodi_item)

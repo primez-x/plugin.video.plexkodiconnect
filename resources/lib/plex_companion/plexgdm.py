@@ -31,6 +31,9 @@ from .. import backgroundthread
 from .. import utils, app, variables as v
 
 log = logging.getLogger('PLEX.plexgdm')
+# Seconds the GDM thread waits for a discovery request before the thread
+# checks whether to stop or suspend. cancel() and suspend() wake the thread at once
+GDM_RECEIVE_TIMEOUT_SECONDS = 5
 
 
 class plexgdm(backgroundthread.KillableThread):
@@ -134,8 +137,29 @@ class plexgdm(backgroundthread.KillableThread):
         self.socket.setsockopt(socket.IPPROTO_IP,
                                socket.IP_ADD_MEMBERSHIP,
                                socket.inet_aton(self.multicast_address) + socket.inet_aton('0.0.0.0'))
-        self.socket.setblocking(0)
+        self.socket.settimeout(GDM_RECEIVE_TIMEOUT_SECONDS)
         return True
+
+    def _wake(self):
+        """Ends a wait for discovery requests with an empty datagram"""
+        sock = self.socket
+        if sock is None:
+            return
+        try:
+            sock.sendto(b'', ('127.0.0.1', sock.getsockname()[1]))
+        except OSError:
+            # The wait ends after GDM_RECEIVE_TIMEOUT_SECONDS
+            pass
+
+    def cancel(self):
+        super().cancel()
+        self._wake()
+
+    def suspend(self, block=False, timeout=None):
+        super().suspend(timeout=timeout)
+        self._wake()
+        if block:
+            super().suspend(block=True, timeout=timeout)
 
     def teardown_socket(self):
         '''
@@ -199,12 +223,18 @@ class plexgdm(backgroundthread.KillableThread):
                     break
             try:
                 data, addr = self.socket.recvfrom(1024)
-            except socket.error:
-                pass
-            else:
-                data = data.decode()
-                log.debug('Received UDP packet from [%s] containing [%s]'
-                          % (addr, data.strip()))
-                if 'M-SEARCH * HTTP/1.' in data:
-                    self.reply(addr)
-            self.sleep(0.5)
+            except socket.timeout:
+                continue
+            except OSError as err:
+                # E.g. the network is down: do not spin on the socket
+                log.debug('Could not receive GDM requests: %s', err)
+                self.sleep(0.5)
+                continue
+            if not data:
+                # _wake()
+                continue
+            data = data.decode()
+            log.debug('Received UDP packet from [%s] containing [%s]'
+                      % (addr, data.strip()))
+            if 'M-SEARCH * HTTP/1.' in data:
+                self.reply(addr)

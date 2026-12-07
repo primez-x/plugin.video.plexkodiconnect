@@ -83,6 +83,29 @@ class FullSyncPlaystateLockTests(unittest.TestCase):
 
 
 
+    def test_playstate_sync_releases_db_locks_within_the_time_budget(self):
+        # Each playstate takes 0.1 s to write on a slow box. A writer waiting
+        # for the DB locks must get them within about DB_LOCK_HOLD_SECONDS,
+        # not after a whole download batch
+        self.module.PLAYSTATE_BATCH_SIZE = 5000
+        clock = [0.0]
+
+        def monotonic():
+            clock[0] += 0.1
+            return clock[0]
+        self.section.iterator = videos('abcde')
+        with patch.object(self.module, 'monotonic', monotonic):
+            self.sync.playstate_per_section(self.section)
+
+        self.assertEqual(self.section.events, [
+            'enter', 'a', 'b', 'c', 'exit',
+            'enter', 'd', 'e', 'exit',
+        ])
+        self.assertEqual(self.section.count, 5)
+        self.assertEqual(len(self.sync.sleeps), 1)
+        self.assertFalse(self.section.locked)
+
+
 class FakeSyncSection(object):
     """A library section as threaded_get_generators() sees it"""
     def __init__(self, section_type):
@@ -128,6 +151,7 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         # plex_ids in the Plex DB that the PMS did not report
         self.stale_plex_ids = {}
         self.removed = []
+        self.deletion_events = []
         self.cancel_after_processing = False
         self.cancelled = False
         test = self
@@ -219,13 +243,16 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
                         is_recorded=lambda plex_id, plex_type: True)
 
                 def __enter__(self):
+                    test.deletion_events.append('enter')
                     return self
 
                 def __exit__(self, exc_type, exc_value, traceback):
+                    test.deletion_events.append('exit')
                     return False
 
                 def remove(self, plex_id, plex_type):
                     test.removed.append((plex_id, plex_type))
+                    test.deletion_events.append(plex_id)
             return Context
 
         self.app = SimpleNamespace(
@@ -328,6 +355,23 @@ class FullSyncLibraryRefreshTests(unittest.TestCase):
         self.assertTrue(deletion_updates)
         self.assertTrue(any('2' in args[2] for args in deletion_updates))
         self.assertEqual(self.removed, [(7, 'movie'), (8, 'movie')])
+
+    def test_deletions_release_the_db_locks_within_the_time_budget(self):
+        # Each deletion takes 0.1 s on a slow box: not 250 of them at once
+        self.stale_plex_ids = {'movie': [1, 2, 3, 4, 5]}
+        clock = [0.0]
+
+        def monotonic():
+            clock[0] += 0.1
+            return clock[0]
+        with patch.object(self.module, 'monotonic', monotonic):
+            self.run_sync()
+
+        movie_events = self.deletion_events[:self.deletion_events.index(5) + 2]
+        self.assertEqual(movie_events, [
+            'enter', 1, 2, 3, 'exit', 'enter', 4, 5, 'exit'])
+        self.assertEqual(self.removed, [(plex_id, 'movie')
+                                        for plex_id in (1, 2, 3, 4, 5)])
 
     def test_playlist_phase_does_not_open_dialog_over_video(self):
         self.module.common.PLAYLIST_SYNC_ENABLED = True

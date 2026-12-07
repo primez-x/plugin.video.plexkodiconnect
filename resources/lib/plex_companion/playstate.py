@@ -37,6 +37,9 @@ GDM_COMPANION_CHECK = 120
 # Seconds between attempts to bind the Companion port while another process
 # (e.g. the previous PKC instance during an add-on update) still holds it
 WEBSERVER_RETRY_DELAY = 10
+# Seconds an idle PlaystateMgr waits for a Kodi player or playlist
+# notification before the thread asks Kodi for the active players again
+IDLE_WAIT_SECONDS = 5
 
 
 def update_player_info(players):
@@ -322,6 +325,33 @@ class PlaystateMgr(backgroundthread.KillableThread):
                 app.APP.deregister_thread(self)
                 log.info("----===## PlaystateMgr stopped ##===----")
 
+    def _wait_for_kodi(self):
+        """
+        Waits while nothing plays until KodiMonitor reports a player or
+        playlist change, instead of asking Kodi for the players every second
+        """
+        changed = getattr(app.APP, 'kodi_playlists_changed', None)
+        if changed is None:
+            self.sleep(1)
+        else:
+            changed.wait(IDLE_WAIT_SECONDS)
+
+    def _wake(self):
+        changed = getattr(app.APP, 'kodi_playlists_changed', None)
+        if changed is not None:
+            # Costs one extra comparison of the Kodi playlists
+            changed.set()
+
+    def cancel(self):
+        super().cancel()
+        self._wake()
+
+    def suspend(self, block=False, timeout=None):
+        super().suspend(timeout=timeout)
+        self._wake()
+        if block:
+            super().suspend(block=True, timeout=timeout)
+
     def _should_poll_playlists(self):
         return playlist_poll_due(getattr(app.APP, 'kodi_playlists_changed', None),
                                  self.last_playlist_poll,
@@ -369,7 +399,7 @@ class PlaystateMgr(backgroundthread.KillableThread):
                 # Then check for Kodi playback
                 players = js.get_players()
                 if not players and signaled_playback_stop:
-                    self.sleep(1)
+                    self._wait_for_kodi()
                     continue
                 elif not players:
                     # Playback has just stopped, need to tell Plex

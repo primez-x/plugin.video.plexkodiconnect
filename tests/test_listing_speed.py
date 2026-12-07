@@ -182,6 +182,7 @@ def load_widgets(js):
     sys.modules['xbmcgui'].ListItem = object
     sys.modules['resources.lib.json_rpc'] = js
     sys.modules['resources.lib.utils'] = types.ModuleType('resources.lib.utils')
+    sys.modules['resources.lib.utils'].window = lambda key: ''
     sys.modules['resources.lib.artwork_urls'] = types.ModuleType(
         'resources.lib.artwork_urls')
     variables = types.ModuleType('resources.lib.variables')
@@ -352,6 +353,35 @@ class WidgetPrefetchTests(IsolatedTestCase):
                             'season.landscape': 'landscape.jpg'}})
                 self.assertEqual(result['art']['poster'], 'poster.jpg')
                 self.assertEqual(result['art']['landscape'], 'landscape.jpg')
+
+    def test_item_built_after_a_plex_user_switch_names_the_new_account(self):
+        # Kodi reuses the Python interpreter (reuselanguageinvoker): a
+        # listing must not leave the listing account for later items, e.g. a detail
+        # item built after a Plex user switch
+        from unittest.mock import MagicMock
+        window = {'PKC.Account.Hash': 'account-a'}
+        self.widgets.utils.window = lambda key: window.get(key, '')
+        sys.modules['resources.lib.plex_membership'] = types.SimpleNamespace(
+            canonical_guid=lambda guid, plex_type: None)
+        api = MagicMock(kodi_id=1, kodi_type='movie', plex_type='movie',
+                        tag='Video')
+        api.fullpath.return_value = ['/movies/a.mkv']
+        api.rating.return_value = 0
+        self.widgets.PLEX_TYPE = 'movie'
+        self.widgets.v.ICON_FROM_PLEXTYPE = {'movie': 'icon.png'}
+        self.widgets.utils.ERROR = lambda **kwargs: self.fail('Crash')
+        self.widgets.utils.extend_url = lambda url, params: url
+        self.widgets.v.ADDON_ID = 'plugin.video.plexkodiconnect'
+
+        self.widgets.prefetch_kodi_details([FakeApi(1)])
+        listed = self.widgets.generate_item(api)
+        window['PKC.Account.Hash'] = 'account-b'
+        later = self.widgets.generate_item(api)
+
+        self.assertEqual(
+            listed['extraproperties']['PlexMembershipAccount'], 'account-a')
+        self.assertEqual(
+            later['extraproperties']['PlexMembershipAccount'], 'account-b')
 
     def test_only_items_generate_item_looks_up_are_prefetched(self):
         apis = [

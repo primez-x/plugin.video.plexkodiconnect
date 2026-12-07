@@ -12,6 +12,7 @@ per-card flash writes on the foreground navigation path.
 
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
+from collections import namedtuple
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
@@ -35,6 +36,9 @@ CACHE_INDEX = CACHE_PREFIX + "Index"
 CACHE_PAYLOAD_SUFFIX = ".Payload"
 CACHE_UPDATED_SUFFIX = ".Updated"
 CACHE_OVERLAY_PREFIX = CACHE_PREFIX + "Watchlist."
+# Time of the newest Watchlist overlay window property: a listing reads the
+# overlay properties of the tiles only while one of them can be fresh
+CACHE_OVERLAY_LATEST = CACHE_OVERLAY_PREFIX + "Latest"
 CACHE_MAINTENANCE_REQUESTED = CACHE_PREFIX + "Maintenance.Requested"
 CACHE_MAINTENANCE_COMPLETED = CACHE_PREFIX + "Maintenance.Completed"
 CACHE_REFRESH_REQUESTED = CACHE_PREFIX + "Refresh.Requested"
@@ -886,6 +890,7 @@ def record_watchlist_state(rating_key, present, account_hash=None):
     if state_property:
         _window_set(state_property, state)
         _window_set(updated_property, str(stored_at))
+        _window_set(CACHE_OVERLAY_LATEST, str(stored_at))
     filename = _overlay_path(rating_key, account_hash)
     if filename is None:
         return state_property is not None
@@ -956,44 +961,100 @@ def watchlist_membership(account_hash=None):
     return keys
 
 
-def watchlist_hint(rating_key, fallback=None):
+# What a listing reads once for the Watchlist hints of all tiles:
+# account_hash: the active account. window_overlays: False if no overlay
+# window property can be fresh. overlay_files: names of the overlay records on
+# disk, or None if unknown. watchlist_keys: see watchlist_membership()
+ListingHints = namedtuple(
+    "ListingHints",
+    ("account_hash", "window_overlays", "overlay_files", "watchlist_keys"),
+)
+
+
+def _watchlist_keys(account_hash):
+    try:
+        return watchlist_membership(account_hash)
+    except Exception as err:
+        LOG.debug("Could not read the cached Plex Watchlist: %s", err)
+        return None
+
+
+def listing_hints(account_hash=None):
+    """Read once per listing what watchlist_hint() needs for every tile."""
+    account_hash = active_account_hash() if account_hash is None else account_hash
+    window_overlays = _freshness(
+        _window_get(CACHE_OVERLAY_LATEST) or None,
+        WATCHLIST_OVERLAY_SECONDS,
+        WATCHLIST_OVERLAY_SECONDS,
+    ) == CACHE_FRESH
+    if account_hash is None:
+        return ListingHints(None, False, frozenset(), None)
+    directory = _directory("overlays", account_hash)
+    if directory is None:
+        # No overlay record can exist for this account
+        overlay_files = frozenset()
+    else:
+        try:
+            with os.scandir(directory) as entries:
+                overlay_files = frozenset(entry.name for entry in entries)
+        except FileNotFoundError:
+            overlay_files = frozenset()
+        except OSError as err:
+            LOG.debug("Could not list the Plex Watchlist overlays: %s", err)
+            overlay_files = None
+    return ListingHints(
+        account_hash, window_overlays, overlay_files, _watchlist_keys(account_hash)
+    )
+
+
+def watchlist_hint(rating_key, fallback=None, listing=None):
     """Prefer a recent verified overlay, then the cached Watchlist listing, to
-    a recent embedded provider hint."""
-    account_hash = active_account_hash()
+    a recent embedded provider hint. Pass listing=listing_hints() when
+    building many tiles."""
+    account_hash = (
+        active_account_hash() if listing is None else listing.account_hash
+    )
     rating_key = plex_discover.normalize_rating_key(rating_key)
     if rating_key is None or account_hash is None:
         return fallback
-    overlay = _overlay_hint(rating_key, account_hash)
+    overlay = _overlay_hint(rating_key, account_hash, listing)
     if overlay is not None:
         return overlay
-    try:
-        members = watchlist_membership(account_hash)
-    except Exception as err:
-        LOG.debug("Could not read the cached Plex Watchlist: %s", err)
-        members = None
+    if listing is None:
+        members = _watchlist_keys(account_hash)
+    else:
+        members = listing.watchlist_keys
     if members is not None:
         return "present" if rating_key in members else "absent"
     return fallback
 
 
-def _overlay_hint(rating_key, account_hash):
+def _overlay_hint(rating_key, account_hash, listing=None):
     """A recently verified state for one item, or None."""
     fallback = None
     state_property, updated_property = _overlay_properties(rating_key, account_hash)
-    try:
-        updated = float(_window_get(updated_property)) if updated_property else None
-    except (TypeError, ValueError):
-        updated = None
-    state = _window_get(state_property) if state_property else None
-    if (
-        state in ("present", "absent")
-        and updated is not None
-        and _freshness(updated, WATCHLIST_OVERLAY_SECONDS, WATCHLIST_OVERLAY_SECONDS)
-        == CACHE_FRESH
-    ):
-        return state
+    if listing is None or listing.window_overlays:
+        try:
+            updated = float(_window_get(updated_property)) if updated_property else None
+        except (TypeError, ValueError):
+            updated = None
+        state = _window_get(state_property) if state_property else None
+        if (
+            state in ("present", "absent")
+            and updated is not None
+            and _freshness(updated, WATCHLIST_OVERLAY_SECONDS, WATCHLIST_OVERLAY_SECONDS)
+            == CACHE_FRESH
+        ):
+            return state
 
-    record = _read_json(_overlay_path(rating_key, account_hash))
+    filename = _overlay_path(rating_key, account_hash)
+    if (
+        listing is not None
+        and listing.overlay_files is not None
+        and (filename is None or os.path.basename(filename) not in listing.overlay_files)
+    ):
+        return fallback
+    record = _read_json(filename)
     if (
         record is None
         or record.get("schema") != RECORD_SCHEMA_VERSION

@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -128,6 +129,61 @@ class ServiceEntryStartupTests(unittest.TestCase):
         self.assertTrue(service_entry.service_loop_wait(
             service_entry.service_loop_sleep_ms(True), wake, sleep=sleeps.append))
         self.assertEqual(sleeps, [33])
+
+    def command_service(self, properties):
+        service_entry = load_service_entry()
+        service = object.__new__(service_entry.Service)
+        service.next_command_read = 0.0
+        service.next_profile_check = 0.0
+        reads = []
+
+        def window(key, value=None, clear=False):
+            if clear:
+                properties.pop(key, None)
+            elif value is None:
+                reads.append(key)
+                return properties.get(key, '')
+        service_entry.utils.window = window
+        clock = [100.0]
+        service_entry.monotonic = lambda: clock[0]
+        return service, reads, clock
+
+    def test_command_property_is_read_after_a_wake_or_once_a_second(self):
+        properties = {}
+        service, reads, clock = self.command_service(properties)
+
+        self.assertEqual(service.read_command(False), '')
+        # Idle 200 ms service loop ticks without a command wake
+        for _ in range(4):
+            clock[0] += 0.2
+            self.assertEqual(service.read_command(False), '')
+        self.assertEqual(len(reads), 1)
+        properties['plexkodiconnect.command'] = 'full-scan'
+        self.assertEqual(service.read_command(True), 'full-scan')
+        self.assertNotIn('plexkodiconnect.command', properties)
+        # A lost wake notification: the command arrives within a second
+        properties['plexkodiconnect.command'] = 'repair-scan'
+        clock[0] += 0.2
+        self.assertEqual(service.read_command(False), '')
+        clock[0] += 1.0
+        self.assertEqual(service.read_command(False), 'repair-scan')
+
+    def test_profile_switch_is_checked_once_a_second(self):
+        properties = {'plex_kodi_profilepath': 'special://profile'}
+        service, reads, clock = self.command_service(properties)
+        service.profile = 'special://profile'
+        service_entry = sys.modules['resources.lib.service_entry']
+        service_entry.app.APP = SimpleNamespace(
+            monitor=SimpleNamespace(abortRequested=lambda: False),
+            stop_pkc=False)
+
+        for _ in range(5):
+            self.assertFalse(service.should_cancel())
+            clock[0] += 0.2
+        self.assertEqual(reads, ['plex_kodi_profilepath'])
+        properties['plex_kodi_profilepath'] = 'special://other'
+        clock[0] += 1.0
+        self.assertTrue(service.should_cancel())
 
     def test_artwork_normalization_runs_in_background_once_per_server(self):
         service_entry = load_service_entry()

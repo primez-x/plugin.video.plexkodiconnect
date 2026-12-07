@@ -1,12 +1,12 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 from logging import getLogger
+from time import monotonic, sleep
 
 from .common import update_kodi_library, PLAYLIST_SYNC_ENABLED
 from .additional_metadata import ProcessMetadataTask
 from ..plex_api import API
 from ..plex_db import PlexDB
-from .. import kodi_db
 from .. import backgroundthread, plex_functions as PF, itemtypes
 from .. import artwork, utils, timing, variables as v, app, playstate
 
@@ -26,6 +26,15 @@ PLAYSTATE_SESSIONS = {}
 # Sessions are dropped on 'stopped', but a missed stop message must not let
 # the dict grow forever. Least recently updated sessions are evicted first
 MAX_PLAYSTATE_SESSIONS = 50
+# Seconds the processing of new, changed or deleted items may keep the Plex
+# and Kodi DB locks. Then the changes are committed and the locks released
+DB_LOCK_HOLD_SECONDS = 0.25
+# Seconds to pause after releasing the DB locks while items remain, so
+# threads waiting for them (e.g. Kodi playstate callbacks) can get a turn
+DB_LOCK_YIELD_SECONDS = 0.01
+# New or changed items downloaded, then written, at a time: a backlog (e.g.
+# built while a video played) never holds the metadata of all items in memory
+WEBSOCKET_CHUNK_ITEMS = 20
 
 
 def store_websocket_message(message):
@@ -71,21 +80,29 @@ def process_websocket_messages():
     update_kodi_video_library, update_kodi_music_library = False, False
     keys_to_delete = []
     changed_items = []
-    for plex_id, message in list(WEBSOCKET_MESSAGES.items()):
+    deletions = []
+    updates = []
+    for message in list(WEBSOCKET_MESSAGES.values()):
         if message['state'] == 9:
-            successful, video, music = process_delete_message(message)
+            deletions.append(message)
         elif now - message['timestamp'] < app.SYNC.backgroundsync_saftymargin:
             # We haven't waited long enough for the PMS to finish processing the
             # item. Do it later (excepting deletions)
             continue
         else:
-            successful, video, music = process_new_item_message(message)
-            if successful:
-                task = ProcessMetadataTask()
-                task.setup(message['plex_id'],
-                           message['plex_type'],
-                           refresh=False)
-                backgroundthread.BGThreader.addTask(task)
+            updates.append(message)
+    results = process_delete_messages(deletions)
+    for result in process_new_item_messages(updates):
+        message, successful = result[:2]
+        if successful:
+            task = ProcessMetadataTask()
+            task.setup(message['plex_id'],
+                       message['plex_type'],
+                       refresh=False)
+            backgroundthread.BGThreader.addTask(task)
+        results.append(result)
+    for message, successful, video, music in results:
+        plex_id = message['plex_id']
         if successful is True:
             keys_to_delete.append(plex_id)
             update_kodi_video_library = True if video else update_kodi_video_library
@@ -109,28 +126,132 @@ def process_websocket_messages():
                             changed_items=changed_items)
 
 
-def process_new_item_message(message):
-    LOG.debug('Message: %s', message)
-    xml = PF.GetPlexMetadata(message['plex_id'])
-    try:
-        plex_type = xml[0].attrib['type']
-    except (IndexError, KeyError, TypeError):
-        LOG.error('Could not download metadata for %s', message['plex_id'])
-        return False, False, False
-    LOG.debug("Processing new/updated PMS item: %s", message['plex_id'])
-    with itemtypes.ITEMTYPE_FROM_PLEXTYPE[plex_type](timing.unix_timestamp()) as typus:
-        typus.add_update(xml[0],
-                         section_name=xml.get('librarySectionTitle'),
-                         section_id=utils.cast(int, xml.get('librarySectionID')))
-    cache_artwork(message['plex_id'], plex_type)
-    return True, plex_type in v.PLEX_VIDEOTYPES, plex_type in v.PLEX_AUDIOTYPES
+def _write_grouped(entries, last_sync, write):
+    """
+    Calls write(typus, plex_type, *entry) for every (plex_type, *entry) of
+    entries. All entries of one Plex type share one DB context (one
+    acquisition of the DB locks, one commit), unless writing them takes
+    longer than DB_LOCK_HOLD_SECONDS: then the DB locks are released in
+    between. Other writers get the DB locks between two contexts.
+    """
+    by_type = {}
+    for entry in entries:
+        by_type.setdefault(entry[0], []).append(entry[1:])
+    first_context = True
+    for plex_type, group in by_type.items():
+        pending = iter(group)
+        entry = next(pending, None)
+        while entry is not None:
+            if not first_context:
+                sleep(DB_LOCK_YIELD_SECONDS)
+            first_context = False
+            with itemtypes.ITEMTYPE_FROM_PLEXTYPE[plex_type](last_sync) as typus:
+                locked_at = monotonic()
+                while entry is not None:
+                    write(typus, plex_type, *entry)
+                    entry = next(pending, None)
+                    if monotonic() - locked_at >= DB_LOCK_HOLD_SECONDS:
+                        break
 
 
-def process_delete_message(message):
-    plex_type = message['plex_type']
-    with itemtypes.ITEMTYPE_FROM_PLEXTYPE[plex_type](None) as typus:
-        typus.remove(message['plex_id'], plex_type=plex_type)
-    return True, plex_type in v.PLEX_VIDEOTYPES, plex_type in v.PLEX_AUDIOTYPES
+def process_new_item_messages(messages):
+    """
+    Downloads the PMS metadata of WEBSOCKET_CHUNK_ITEMS messages without
+    holding a DB lock, writes these items, then continues with the next
+    chunk. A failing item does not hold back the others. Returns a list of
+    the tuples
+        (message, successful, video, music)
+    """
+    results = []
+    for start in range(0, len(messages), WEBSOCKET_CHUNK_ITEMS):
+        results.extend(_process_new_item_chunk(
+            messages[start:start + WEBSOCKET_CHUNK_ITEMS]))
+    return results
+
+
+def _process_new_item_chunk(messages):
+    results = []
+    downloads = []
+    for message in messages:
+        LOG.debug('Message: %s', message)
+        # Per item: movies need their trailers (extras)
+        xml = PF.GetPlexMetadata(message['plex_id'])
+        try:
+            plex_type = xml[0].attrib['type']
+        except (IndexError, KeyError, TypeError):
+            LOG.error('Could not download metadata for %s', message['plex_id'])
+            results.append((message, False, False, False))
+            continue
+        downloads.append((plex_type, message, xml))
+    art_urls = []
+
+    def write(typus, plex_type, message, xml):
+        LOG.debug("Processing new/updated PMS item: %s", message['plex_id'])
+        urls = []
+        try:
+            with typus.item_savepoint():
+                typus.add_update(
+                    xml[0],
+                    section_name=xml.get('librarySectionTitle'),
+                    section_id=utils.cast(int, xml.get('librarySectionID')))
+                if CACHING_ENABLED:
+                    item = typus.plexdb.item_by_id(message['plex_id'],
+                                                   plex_type)
+                    if item:
+                        urls = list(typus.kodidb.art_urls(item['kodi_id'],
+                                                          item['kodi_type']))
+                    else:
+                        LOG.error('Could not retrieve Plex db info for %s',
+                                  message['plex_id'])
+        except itemtypes.ItemRollbackError:
+            # Ends the DB context without a commit
+            raise
+        except Exception:
+            # Only this item's writes are undone; retried like a failed
+            # download
+            LOG.exception('Could not process new/updated PMS item %s',
+                          message['plex_id'])
+            results.append((message, False, False, False))
+            return
+        art_urls.extend(urls)
+        results.append((message,
+                        True,
+                        plex_type in v.PLEX_VIDEOTYPES,
+                        plex_type in v.PLEX_AUDIOTYPES))
+    _write_grouped(downloads, timing.unix_timestamp(), write)
+    # Without the DB locks
+    for url in art_urls:
+        artwork.cache_url(url)
+    return results
+
+
+def process_delete_messages(messages):
+    """
+    Removes the items of messages from the Kodi DB. A failing item does not
+    hold back the others. Returns a list of the tuples
+        (message, successful, video, music)
+    """
+    results = []
+
+    def remove(typus, plex_type, message):
+        try:
+            with typus.item_savepoint():
+                typus.remove(message['plex_id'], plex_type=plex_type)
+        except itemtypes.ItemRollbackError:
+            # Ends the DB context without a commit
+            raise
+        except Exception:
+            LOG.exception('Could not remove PMS item %s', message['plex_id'])
+            results.append((message, False, False, False))
+            return
+        results.append((message,
+                        True,
+                        plex_type in v.PLEX_VIDEOTYPES,
+                        plex_type in v.PLEX_AUDIOTYPES))
+    _write_grouped(((message['plex_type'], message) for message in messages),
+                   None,
+                   remove)
+    return results
 
 
 def store_timeline_message(data):
@@ -342,8 +463,9 @@ def process_playing(data):
         # Get an up-to-date XML from the PMS because PMS will NOT directly
         # tell us: duration of item viewCount
         if not session.get('duration'):
-            xml = PF.GetPlexMetadata(plex_id)
-            if xml in (None, 401):
+            # Without extras, reviews and markers
+            xml = PF.playstate_metadata([plex_id])
+            if xml in (None, 401) or not len(xml):
                 LOG.error('Could not get up-to-date xml for item %s',
                           plex_id)
                 continue
@@ -401,23 +523,6 @@ def process_playing(data):
         if written:
             session['written_resume'] = resume
 
-
-def cache_artwork(plex_id, plex_type, kodi_id=None, kodi_type=None):
-    """
-    Triggers caching of artwork (if so enabled in the PKC settings)
-    """
-    if not CACHING_ENABLED:
-        return
-    if not kodi_id:
-        with PlexDB(lock=False) as plexdb:
-            item = plexdb.item_by_id(plex_id, plex_type)
-        if not item:
-            LOG.error('Could not retrieve Plex db info for %s', plex_id)
-            return
-        kodi_id, kodi_type = item['kodi_id'], item['kodi_type']
-    with kodi_db.KODIDB_FROM_PLEXTYPE[plex_type](lock=False) as kodidb:
-        for url in kodidb.art_urls(kodi_id, kodi_type):
-            artwork.cache_url(url)
 
 def is_section_synced(section_id):
     """

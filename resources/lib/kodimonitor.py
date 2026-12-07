@@ -6,7 +6,8 @@ PKC Kodi Monitoring implementation
 from logging import getLogger
 from json import loads
 import copy
-from threading import Lock
+import queue
+from threading import Lock, Thread
 from time import monotonic
 import xbmc
 
@@ -44,6 +45,22 @@ KODI_PLAYLIST_CHANGE_METHODS = frozenset((
     # Shuffle and repeat change the order of the playlist
     'Player.OnPropertyChanged',
 ))
+# Kodi notifications whose handlers read or change the playqueues and
+# app.PLAYSTATE. They run one at a time in arrival order on the playback event
+# thread: Kodi calls onNotification on the service thread, and the handlers
+# can wait for the PMS (POST /playQueues) and the databases
+PLAYBACK_EVENT_METHODS = frozenset((
+    'Player.OnPlay',
+    'Player.OnAVChange',
+    'Player.OnStop',
+    'Playlist.OnAdd',
+    'Playlist.OnClear',
+    'VideoLibrary.OnUpdate',
+))
+# Seconds the service shutdown waits for queued playback stops. Kodi kills a
+# Python script 5 s after the abort request (PYTHON_SCRIPT_TIMEOUT in
+# xbmc/interfaces/python/PythonInvoker.cpp, CPythonInvoker::stop())
+PLAYBACK_EVENTS_SHUTDOWN_SECONDS = 3
 
 WAIT_BEFORE_INIT_STREAMS = 6
 # Kodi may report the playing item late after Player.OnPlay: until then,
@@ -606,12 +623,92 @@ def _force_kodi_watched(handoff, kodi_id, kodi_type, handoff_key):
     return True
 
 
+class PlaybackEvents(object):
+    """
+    Runs handle(method, data) for each queued Kodi notification on one
+    thread, one at a time and in the order of put(). The thread starts with
+    the first notification.
+    """
+    def __init__(self, handle):
+        self._handle = handle
+        self._queue = queue.Queue()
+        self._lock = Lock()
+        self._thread = None
+        self._closed = False
+
+    def put(self, method, data):
+        with self._lock:
+            if self._closed:
+                LOG.debug('PKC is stopping: ignoring %s', method)
+                return
+            self._queue.put((method, data))
+            if self._thread is None:
+                self._thread = Thread(target=self._run,
+                                      name='PKC-PLAYBACK-EVENTS')
+                self._thread.start()
+
+    def _run(self):
+        while True:
+            event = self._queue.get()
+            try:
+                if event is None:
+                    return
+                self._handle(*event)
+            except Exception:
+                LOG.exception('Could not process Kodi notification %s',
+                              event[0])
+            finally:
+                self._queue.task_done()
+
+    def join(self):
+        """Blocks until every queued notification was processed"""
+        self._queue.join()
+
+    def shutdown(self, timeout=PLAYBACK_EVENTS_SHUTDOWN_SECONDS):
+        """
+        Ends the thread. Of the queued notifications, only the playback stops
+        are still processed, next, to record the playstate. Waits at most
+        timeout seconds.
+
+        A stop after a dropped playback start belongs to a playback PKC does
+        not know: the stop does not record the state of the previous one
+        """
+        with self._lock:
+            self._closed = True
+            thread = self._thread
+            if thread is None:
+                return
+            pending = []
+            while True:
+                try:
+                    pending.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+                self._queue.task_done()
+            start_dropped = False
+            for method, data in pending:
+                if method == 'Player.OnStop':
+                    if start_dropped:
+                        data = dict(data or {}, pkc_stale=True)
+                    self._queue.put((method, data))
+                else:
+                    LOG.debug('PKC is stopping: dropping %s', method)
+                    start_dropped = start_dropped or method == 'Player.OnPlay'
+            self._queue.put(None)
+        thread.join(timeout)
+        if thread.is_alive():
+            LOG.warning('Kodi playback notifications still pending at '
+                        'shutdown')
+
+
 class KodiMonitor(xbmc.Monitor):
     """
     PKC implementation of the Kodi Monitor class. Invoke only once.
     """
 
     def __init__(self):
+        # Kodi notifications that change the playqueues or app.PLAYSTATE
+        self.playback_events = PlaybackEvents(self._process_playback_event)
         # True once _json_item() waited for Kodi for the current playback
         self._json_item_settled = False
         # The last playing item Kodi reported, (kodi_id, kodi_type, path)
@@ -667,15 +764,16 @@ class KodiMonitor(xbmc.Monitor):
             event = getattr(app.APP, 'command_event', None)
             if event is not None:
                 event.set()
-        elif method == "Player.OnPlay":
-            with app.APP.lock_playqueues:
-                self.PlayBackStart(data)
-        elif method == 'Player.OnAVChange':
-            with app.APP.lock_playqueues:
-                self._on_av_change(data)
-        elif method == "Player.OnStop":
-            with app.APP.lock_playqueues:
-                _playback_cleanup(ended=data.get('end'))
+        elif method in PLAYBACK_EVENT_METHODS:
+            if method == 'Playlist.OnAdd' and 'item' in data and \
+                    data['item'].get('type') == v.KODI_TYPE_SHOW:
+                # Hitting the "browse" button on tv show info dialog
+                # Hence show the tv show directly
+                xbmc.executebuiltin("Dialog.Close(all, true)")
+                js.activate_window('videos',
+                                   'videodb://tvshows/titles/%s/' % data['item']['id'])
+            # Never wait for the PMS or the databases on this thread
+            self.playback_events.put(method, data)
         elif method in ('Player.OnSeek', 'Player.OnPause', 'Player.OnResume'):
             # A seek or playback-state transition invalidates the next marker
             # deadline. The next service tick must re-read player time once,
@@ -689,23 +787,8 @@ class KodiMonitor(xbmc.Monitor):
             event = getattr(app.APP, 'discover_maintenance_event', None)
             if event is not None:
                 event.set()
-        elif method == 'Playlist.OnAdd':
-            if 'item' in data and data['item'].get('type') == v.KODI_TYPE_SHOW:
-                # Hitting the "browse" button on tv show info dialog
-                # Hence show the tv show directly
-                xbmc.executebuiltin("Dialog.Close(all, true)")
-                js.activate_window('videos',
-                                   'videodb://tvshows/titles/%s/' % data['item']['id'])
-            with app.APP.lock_playqueues:
-                self._playlist_onadd(data)
         elif method == 'Playlist.OnRemove':
             self._playlist_onremove(data)
-        elif method == 'Playlist.OnClear':
-            with app.APP.lock_playqueues:
-                self._playlist_onclear(data)
-        elif method == "VideoLibrary.OnUpdate":
-            with app.APP.lock_playqueues:
-                _videolibrary_onupdate(data)
         elif method in ("VideoLibrary.OnRemove", "VideoLibrary.OnScanFinished", "VideoLibrary.OnCleanFinished"):
             plex_membership.invalidate_library()
         elif method == "System.OnSleep":
@@ -739,6 +822,26 @@ class KodiMonitor(xbmc.Monitor):
                 now >= self._screensaver_sync_at):
             self._screensaver_sync_at = None
             app.SYNC.run_lib_scan = 'full'
+
+    def _process_playback_event(self, method, data):
+        """
+        Called on the playback event thread for each notification of
+        PLAYBACK_EVENT_METHODS, in the order Kodi sent them
+        """
+        with app.APP.lock_playqueues:
+            if method == 'Player.OnPlay':
+                self.PlayBackStart(data)
+            elif method == 'Player.OnAVChange':
+                self._on_av_change(data)
+            elif method == 'Player.OnStop':
+                _playback_cleanup(ended=data.get('end'),
+                                  record=not data.get('pkc_stale'))
+            elif method == 'Playlist.OnAdd':
+                self._playlist_onadd(data)
+            elif method == 'Playlist.OnClear':
+                self._playlist_onclear(data)
+            elif method == 'VideoLibrary.OnUpdate':
+                _videolibrary_onupdate(data)
 
     def _playlist_onadd(self, data):
         """
@@ -780,23 +883,19 @@ class KodiMonitor(xbmc.Monitor):
             LOG.debug('Detected PKC clear - ignoring')
 
     @staticmethod
-    def _get_ids(kodi_id, kodi_type, path):
+    def _plex_db_item(kodi_id, kodi_type, path):
         """
-        Returns the tuple (plex_id, plex_type) or (None, None)
+        Returns the Plex DB entry (with plex_id, plex_type, kodi_id and
+        kodi_type) of the playing library item or None
         """
         # No Kodi id returned by Kodi, even if there is one. Ex: Widgets
-        plex_id = None
-        plex_type = None
         # If using direct paths and starting playback from a widget
         if not kodi_id and kodi_type and path:
             kodi_id, _ = kodi_db.kodiid_from_filename(path, kodi_type)
-        if kodi_id:
-            with PlexDB(lock=False) as plexdb:
-                db_item = plexdb.item_by_kodi_id(kodi_id, kodi_type)
-            if db_item:
-                plex_id = db_item['plex_id']
-                plex_type = db_item['plex_type']
-        return plex_id, plex_type
+        if not kodi_id:
+            return None
+        with PlexDB(lock=False) as plexdb:
+            return plexdb.item_by_kodi_id(kodi_id, kodi_type)
 
     @staticmethod
     def _add_remaining_items_to_playlist(playqueue):
@@ -837,7 +936,8 @@ class KodiMonitor(xbmc.Monitor):
         item = self._query_json_item(playerid)
         if not self._json_item_settled:
             # Just after playback start, Kodi might still report nothing or
-            # the previous item: ask again shortly
+            # the previous item: ask again shortly. This runs on the playback
+            # event thread: Kodi delivers no notifications during this wait
             self._json_item_settled = True
             for _ in range(JSON_ITEM_ATTEMPTS - 1):
                 if ((item[0] or item[2]) and
@@ -958,17 +1058,25 @@ class KodiMonitor(xbmc.Monitor):
             LOG.debug('Need to initialize Plex and PKC playqueue')
             if not kodi_id or not kodi_type or not path:
                 kodi_id, kodi_type, path = self._json_item(playerid)
-            plex_id, plex_type = self._get_ids(kodi_id, kodi_type, path)
-            if not plex_id:
+            db_item = self._plex_db_item(kodi_id, kodi_type, path)
+            if not db_item:
                 LOG.debug('No Plex id obtained - aborting playback report')
                 app.PLAYSTATE.player_states[playerid] = copy.deepcopy(app.PLAYSTATE.template)
                 return
+            plex_id = db_item['plex_id']
+            plex_type = db_item['plex_type']
             try:
-                item = PL.init_plex_playqueue(playqueue, plex_id=plex_id)
+                # With the Plex DB entry, init_plex_playqueue() needs no DB lookups
+                item = PL.init_plex_playqueue(
+                    playqueue,
+                    plex_id=plex_id,
+                    plex_type=plex_type,
+                    kodi_item={'id': db_item['kodi_id'],
+                               'type': db_item['kodi_type'],
+                               'file': path})
             except exceptions.PlaylistError:
                 LOG.info('Could not initialize the Plex playlist')
                 return
-            item.file = path
             # Set the Plex container key (e.g. using the Plex playqueue)
             container_key = None
             if info['playlistid'] != -1:
@@ -1063,11 +1171,12 @@ class KodiMonitor(xbmc.Monitor):
         pass
 
 
-def _playback_cleanup(ended=False):
+def _playback_cleanup(ended=False, record=True):
     """
     PKC cleanup after playback ends/is stopped. Pass ended=True if Kodi
     completely finished playing an item (because we will get and use wrong
-    timing data otherwise)
+    timing data otherwise). Pass record=False if the player states belong to
+    another playback than the stopped one
     """
     LOG.debug('playback_cleanup called. Active players: %s',
               app.PLAYSTATE.active_players)
@@ -1088,7 +1197,7 @@ def _playback_cleanup(ended=False):
                     DU().downloadUrl, None,
                     '{server}/video/:/transcode/universal/stop',
                     parameters={'session': v.PKC_MACHINE_IDENTIFIER}))
-        if playerid == 1:
+        if playerid == 1 and record:
             # Bookmarks might not be pickup up correctly, so let's do them
             # manually. Applies to addon paths, but direct paths might have
             # started playback via PMS

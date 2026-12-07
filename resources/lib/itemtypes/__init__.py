@@ -3,6 +3,7 @@
 from .movies import Movie
 from .tvshows import Show, Season, Episode
 from .music import Artist, Album, Song
+from .common import ItemRollbackError
 from .. import variables as v
 
 # Note: always use same order of URL arguments, NOT urlencode:

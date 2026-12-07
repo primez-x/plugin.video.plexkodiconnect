@@ -46,6 +46,10 @@ SKIP_MARKER_COUNTDOWN_SLEEP_MS = 33
 # notification) only between xbmc.sleep() calls, so idle sleeps are sliced
 SERVICE_LOOP_WAKE_SLICE_MS = 40
 DISCOVER_WAKE_FALLBACK_SECONDS = 60.0
+# Seconds between reads of the command window property without a command
+# wake notification (a lost notification), and between Kodi profile checks
+COMMAND_FALLBACK_SECONDS = 1.0
+PROFILE_CHECK_SECONDS = 1.0
 # Discover tiles take their Watchlist hint from the cached Watchlist; refetch
 # it after sign-in and then at this interval (see _schedule_watchlist_warm)
 WATCHLIST_WARM_INTERVAL_SECONDS = 10 * 60.0
@@ -102,6 +106,10 @@ class Service(object):
 
     def __init__(self):
         self._init_done = False
+        # monotonic() deadlines of the next fallback command read and profile
+        # check, see read_command() and should_cancel()
+        self.next_command_read = 0.0
+        self.next_profile_check = 0.0
         # Detect switch of Kodi profile - a second instance of PKC is started
         self.profile = xbmcvfs.translatePath("special://profile")
         utils.window("plex_kodi_profilepath", value=self.profile)
@@ -198,10 +206,28 @@ class Service(object):
         clientinfo.getDeviceId()
 
     def should_cancel(self):
-        if self.profile != utils.window("plex_kodi_profilepath"):
-            LOG.info("Kodi profile switch detected, shutting this instance down")
-            return True
+        now = monotonic()
+        if now >= self.next_profile_check:
+            self.next_profile_check = now + PROFILE_CHECK_SECONDS
+            if self.profile != utils.window("plex_kodi_profilepath"):
+                LOG.info("Kodi profile switch detected, shutting this instance down")
+                return True
         return app.APP.monitor.abortRequested() or app.APP.stop_pkc
+
+    def read_command(self, woken):
+        """
+        Returns the command another PKC Python instance posted, or "". Reads
+        the window property after a command wake (woken=True), else only
+        every COMMAND_FALLBACK_SECONDS in case Kodi lost the notification
+        """
+        now = monotonic()
+        if not woken and now < self.next_command_read:
+            return ""
+        self.next_command_read = now + COMMAND_FALLBACK_SECONDS
+        plex_command = utils.window("plexkodiconnect.command")
+        if plex_command:
+            utils.window("plexkodiconnect.command", clear=True)
+        return plex_command
 
     def on_connection_check(self, result):
         """
@@ -944,15 +970,19 @@ class Service(object):
             self.companion_polling = None
 
         # Main PKC program loop
+        # True if the loop must read the command window property now
+        woken = True
         while not self.should_cancel():
             app.APP.monitor.run_due_tasks()
 
             # Check for PKC commands from other Python instances
-            plex_command = utils.window("plexkodiconnect.command")
+            plex_command = self.read_command(woken)
+            woken = False
             if plex_command:
                 # Commands/user interaction received from other PKC Python
                 # instances (default.py and context.py instead of service.py)
-                utils.window("plexkodiconnect.command", clear=True)
+                # Another command may follow at once
+                woken = True
                 task = None
                 normal_priority = False
                 if plex_command.startswith("PLAY-"):
@@ -1098,7 +1128,9 @@ class Service(object):
                 continue
 
             if app.APP.suspend:
-                service_loop_wait(100, getattr(app.APP, "command_event", None))
+                woken = service_loop_wait(
+                    100, getattr(app.APP, "command_event", None)
+                )
                 continue
 
             self._schedule_artwork_normalization()
@@ -1160,7 +1192,7 @@ class Service(object):
                 self._schedule_watchlist_warm()
                 self._schedule_discover_refresh()
 
-            service_loop_wait(
+            woken = service_loop_wait(
                 service_loop_sleep_ms(skip_marker_countdown_visible),
                 # Set by KodiMonitor when another PKC instance posts a command
                 getattr(app.APP, "command_event", None),
@@ -1170,6 +1202,9 @@ class Service(object):
         # Tell all threads to terminate (e.g. several lib sync threads)
         LOG.debug("Aborting all threads")
         app.APP.stop_pkc = True
+        # Record the playstate of a playback Kodi stopped just now, before
+        # the background tasks stop
+        app.APP.monitor.playback_events.shutdown()
         if self.discover_refresh_threader is not None:
             self.discover_refresh_threader.shutdown(block=False)
         if self.discover_maintenance_threader is not None:

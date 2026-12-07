@@ -245,6 +245,39 @@ class CompanionPlaystateTimelineTests(unittest.TestCase):
         self.assertEqual(self._sent(), [('playing', '60000'),
                                         ('stopped', '60000')])
 
+    def test_idle_loop_waits_for_a_kodi_notification(self):
+        import time
+        changed = threading.Event()
+        self.playstate.app.APP.kodi_playlists_changed = changed
+        self.playstate.app.PLAYSTATE = SimpleNamespace(item=None)
+        self.playstate.timing.unix_timestamp = time.monotonic
+        asked = []
+        self.playstate.js.get_players = lambda: asked.append(True) or {}
+        self.mgr.gdm = SimpleNamespace(start=lambda: None)
+        self.mgr._should_poll_playlists = lambda: changed.clear()
+        self.mgr.should_suspend = lambda: False
+        stop = threading.Event()
+        self.mgr.should_cancel = stop.is_set
+        self.mgr.sleep = time.sleep
+        loop = threading.Thread(target=self.mgr._run, daemon=True)
+        loop.start()
+        try:
+            time.sleep(1.5)
+            # Not once a second while nothing plays
+            self.assertEqual(len(asked), 1)
+            changed.set()
+            for _ in range(100):
+                if len(asked) == 2:
+                    break
+                time.sleep(0.01)
+            # Kodi reported a player change: ask at once
+            self.assertEqual(len(asked), 2)
+        finally:
+            stop.set()
+            changed.set()
+            loop.join(5)
+        self.assertFalse(loop.is_alive())
+
     def test_video_stop_is_sent_when_audio_starts_without_an_idle_tick(self):
         self._tick('playing', 60000)
         audio = _stopped_timeline()

@@ -1,5 +1,6 @@
 import importlib
 import sys
+import threading
 import time
 import types
 import unittest
@@ -14,6 +15,12 @@ if str(REPO_ROOT) not in sys.path:
 
 
 class DummyLock(object):
+    def acquire(self, blocking=True):
+        return True
+
+    def release(self):
+        pass
+
     def __enter__(self):
         return self
 
@@ -358,6 +365,44 @@ class SkipPlexMarkersTests(unittest.TestCase):
         skip_plex_markers.skip_active_marker()
 
         self.assertEqual(app.APP.player.seeks, [45.0])
+
+
+    def test_check_does_not_wait_while_a_playback_transition_holds_the_lock(self):
+        # The service main loop also receives Kodi's notifications: the
+        # playback event thread may hold the playqueue lock while the PMS
+        # answers a new playback start
+        skip_plex_markers, app, _ = load_skip_plex_markers(progress=5.0)
+        app.APP.lock_playqueues = threading.RLock()
+        app.PLAYSTATE.active_players = {1}
+        app.PLAYSTATE.player_states = {
+            1: {
+                'markers': [(3600.0, 3645.0, 'intro', False)],
+                'markers_hidden': {},
+                'speed': 1,
+            },
+        }
+        locked = threading.Event()
+        release = threading.Event()
+
+        def playback_start():
+            with app.APP.lock_playqueues:
+                locked.set()
+                release.wait(5)
+        transition = threading.Thread(target=playback_start)
+        transition.start()
+        try:
+            self.assertTrue(locked.wait(5))
+            checker = threading.Thread(target=skip_plex_markers.check)
+            checker.start()
+            checker.join(1.0)
+            self.assertFalse(checker.is_alive())
+            self.assertEqual(app.APP.player.get_time_calls, 0)
+        finally:
+            release.set()
+            transition.join(5)
+        # The next call after the transition checks the markers
+        skip_plex_markers.check()
+        self.assertEqual(app.APP.player.get_time_calls, 1)
 
 
 if __name__ == '__main__':

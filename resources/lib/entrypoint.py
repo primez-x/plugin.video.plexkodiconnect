@@ -636,14 +636,15 @@ def show_section(section_index):
         directory_item(label, path)
 
 
-def _set_provider_props(item, child, provider_state_is_current):
+def _set_provider_props(item, child, provider_state_is_current, listing=None):
     """
     Publish a provider (Plex Discover) item's identity on a list item: its
     opaque provider ratingKey, plex:// guid and Watchlist hint. Shared by
     Discover hub tiles and library-matched Watchlist tiles so the skin's
     Watchlist state and add/remove action work on both.
     Returns the normalized provider rating key, or None if it is invalid
-    (then nothing is set).
+    (then nothing is set). Pass the listing's discover_cache.listing_hints()
+    when building many tiles.
     """
     rating_key = plex_discover.normalize_rating_key(child.get("ratingKey"))
     if rating_key is None:
@@ -653,14 +654,17 @@ def _set_provider_props(item, child, provider_state_is_current):
     provider_hint = None
     if provider_state_is_current:
         provider_hint = watchlist_state.provider_state_hint(child.get("userState"))
-    watchlist_hint = discover_cache.watchlist_hint(rating_key, provider_hint)
+    watchlist_hint = discover_cache.watchlist_hint(rating_key, provider_hint, listing)
     if watchlist_hint:
         props[watchlist_state.DISCOVER_HINT_PROPERTY] = watchlist_hint
     guid = child.get("guid")
     if guid:
         props["plexguid"] = guid
         item.setdefault("uniqueid", {})["plex"] = guid
-    account_hash = getattr(discover_cache, "active_account_hash", lambda: None)()
+    if listing is not None:
+        account_hash = listing.account_hash
+    else:
+        account_hash = getattr(discover_cache, "active_account_hash", lambda: None)()
     if account_hash:
         props["PlexMembershipAccount"] = account_hash
     try:
@@ -804,8 +808,11 @@ def show_listing(xml, plex_type=None, section_id=None, synched=True, key=None):
     listing_timer.mark("details")
 
     all_items = []
+    listing = None
+    # Read once for all items
+    membership_account = utils.window("PKC.Account.Hash")
     for api, provider_xml in all_entries:
-        item = widgets.generate_item(api)
+        item = widgets.generate_item(api, membership_account)
         if item is None:
             continue
         if provider_xml is not None:
@@ -813,7 +820,11 @@ def show_listing(xml, plex_type=None, section_id=None, synched=True, key=None):
             # like a library-matched Discover hub tile, also carries the
             # provider identity and Watchlist hint for the skin's Watchlist
             # state and add/remove action.
-            _set_provider_props(item, provider_xml, provider_state_is_current)
+            if listing is None:
+                listing = discover_cache.listing_hints()
+            _set_provider_props(
+                item, provider_xml, provider_state_is_current, listing
+            )
         # For non-DB watchlist items, inject ratingKey so the context menu
         # remove-from-watchlist action works for discover/non-library items
         elif key == "watchlist" and not api.kodi_id:
@@ -1334,22 +1345,27 @@ def _discover_cards(metadata, url, account_hash=None):
         local_api or provider_api for provider_api, local_api in tiles
     )
     listing_timer.mark("details")
+    # Read once for all tiles
+    listing = discover_cache.listing_hints(account_hash)
+    membership_account = utils.window("PKC.Account.Hash")
     favourite_keys, account_hash = _listing_favourites(account_hash)
     all_items = []
     for provider_api, local_api in tiles:
         child = provider_api.xml
         api = local_api or provider_api
-        item = widgets.generate_item(api)
+        item = widgets.generate_item(api, membership_account)
         if item is None:
             continue
         # Keep the provider identity for direct Watchlist actions. A local
         # match deliberately retains its native PKC playback route; only
         # provider-only items need a detail route and a non-playable state.
-        rating_key = _set_provider_props(item, child, provider_state_is_current)
+        rating_key = _set_provider_props(
+            item, child, provider_state_is_current, listing
+        )
         if rating_key is None:
             continue
         item["extraproperties"]["PlexDiscoverDetail"] = "true"
-        if favourite_keys is not None and discover_cache.account_matches(account_hash):
+        if favourite_keys is not None:
             item["extraproperties"]["PlexFavouriteHint"] = (
                 "present" if rating_key in favourite_keys else "absent"
             )
@@ -1365,6 +1381,10 @@ def _discover_cards(metadata, url, account_hash=None):
             item["isFolder"] = False
             item["IsPlayable"] = "false"
         all_items.append(item)
+    if favourite_keys is not None and not discover_cache.account_matches(account_hash):
+        # The Plex account changed while the tiles were built
+        for item in all_items:
+            item["extraproperties"].pop("PlexFavouriteHint", None)
     return [(item["file"], item, item.get("isFolder", False)) for item in all_items]
 
 

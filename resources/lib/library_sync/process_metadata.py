@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from logging import getLogger
 import queue
+from time import monotonic
 
 from . import common, sections
 from ..plex_db import PlexDB
@@ -9,6 +10,10 @@ from .. import backgroundthread, app
 LOG = getLogger('PLEX.sync.process_metadata')
 
 COMMIT_TO_DB_EVERY_X_ITEMS = 500
+# Seconds a batch may keep the Plex and Kodi DB locks. Then the batch is
+# committed and the locks are released. Other writers (e.g. the playstate of
+# a playback Kodi just stopped) wait at most about this long
+DB_LOCK_HOLD_SECONDS = 0.25
 # Seconds to pause after releasing the DB locks at a full batch so threads
 # waiting for them (e.g. Kodi playstate callbacks) can get a turn
 DB_LOCK_YIELD_SECONDS = 0.01
@@ -92,6 +97,7 @@ class ProcessMetadataThread(common.LibrarySyncMixin,
             # entire section: other writers (e.g. Kodi playstate callbacks)
             # would block for all of it
             with section.context(self.current_time) as context:
+                locked_at = monotonic()
                 while not self.should_cancel():
                     if item is None or item['section'] != section:
                         break
@@ -107,10 +113,15 @@ class ProcessMetadataThread(common.LibrarySyncMixin,
                                        children=item['children'])
                     processed += 1
                     section.count += 1
-                    if processed >= COMMIT_TO_DB_EVERY_X_ITEMS:
+                    if (processed >= COMMIT_TO_DB_EVERY_X_ITEMS or
+                            monotonic() - locked_at >= DB_LOCK_HOLD_SECONDS):
                         batch_done = True
                         break
-                    item = self._get(timeout=QUEUE_WAIT_WITH_DB_LOCKS_SECONDS)
+                    # Never keep the DB locks beyond their time budget
+                    # while waiting for the next download
+                    item = self._get(timeout=max(0.0, min(
+                        QUEUE_WAIT_WITH_DB_LOCKS_SECONDS,
+                        DB_LOCK_HOLD_SECONDS - (monotonic() - locked_at))))
                     if item is _TIMED_OUT:
                         # Don't wait for PMS metadata downloads while
                         # holding the DB locks

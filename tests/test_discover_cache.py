@@ -367,6 +367,73 @@ class DiscoverCacheTests(unittest.TestCase):
             properties["plex_token"] = "account-two"
             self.assertEqual(cache.watchlist_hint("item", "absent"), "absent")
 
+    def count_lookups(self, cache):
+        """Counts window property reads and overlay record reads"""
+        counts = {"window": 0, "open": 0}
+        window, read_json = cache.utils.window, cache._read_json
+
+        def counted_window(key, value=None, clear=False):
+            if value is None and not clear:
+                counts["window"] += 1
+            return window(key, value=value, clear=clear)
+
+        def counted_read_json(filename):
+            counts["open"] += 1
+            return read_json(filename)
+        cache.utils.window = counted_window
+        cache._read_json = counted_read_json
+        return counts
+
+    def test_listing_reads_the_overlays_once_for_all_tiles(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, _ = load_cache(profile)
+            cache.time = lambda: 100.0
+            # Toggled minutes ago: no overlay can be fresh any more
+            self.assertTrue(cache.record_watchlist_state("odyssey", False))
+            cache.time = lambda: 100.0 + cache.WATCHLIST_OVERLAY_SECONDS + 1
+            counts = self.count_lookups(cache)
+
+            listing = cache.listing_hints()
+            per_listing = dict(counts)
+            hints = [cache.watchlist_hint("item%s" % number, "absent", listing)
+                     for number in range(50)]
+
+            self.assertEqual(hints, ["absent"] * 50)
+            # Not 3 window reads and a failed file open per tile
+            self.assertEqual(counts, per_listing)
+
+    def test_listing_hints_keep_recent_overlays(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(cache.record_watchlist_state("odyssey", True))
+            cache.time = lambda: 101.0
+
+            listing = cache.listing_hints()
+            self.assertEqual(cache.watchlist_hint("odyssey", "absent", listing), "present")
+            self.assertEqual(cache.watchlist_hint("other", "absent", listing), "absent")
+
+            # Kodi restarted: only the overlay record on disk is left
+            for key in [key for key in properties if key != "plex_token"]:
+                del properties[key]
+            counts = self.count_lookups(cache)
+            listing = cache.listing_hints()
+            self.assertEqual(cache.watchlist_hint("odyssey", "absent", listing), "present")
+            self.assertEqual(cache.watchlist_hint("other", "absent", listing), "absent")
+            # Only the record of the item with an overlay is read
+            self.assertEqual(counts["open"], 1)
+
+    def test_listing_hints_belong_to_one_account(self):
+        with tempfile.TemporaryDirectory() as profile:
+            cache, properties = load_cache(profile)
+            cache.time = lambda: 100.0
+            self.assertTrue(cache.record_watchlist_state("item", True))
+            cache.time = lambda: 101.0
+            properties["plex_token"] = "account-two"
+
+            listing = cache.listing_hints()
+            self.assertEqual(cache.watchlist_hint("item", "absent", listing), "absent")
+
     def test_claimed_refresh_can_receive_one_dirty_requeue(self):
         with tempfile.TemporaryDirectory() as profile:
             cache, _ = load_cache(profile)
