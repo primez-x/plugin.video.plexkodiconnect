@@ -192,7 +192,8 @@ def triage(mode, params, path, arguments, itemid):
     elif mode == "discover_detail":
         from resources.lib import entrypoint
 
-        entrypoint.discover_detail(params.get("rating_key"))
+        entrypoint.discover_detail(
+            params.get("rating_key"), params.get("library_only") == "1")
         return
     elif mode == "watchlist_add_search":
         if params.get("tmdb_id"):

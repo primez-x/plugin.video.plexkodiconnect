@@ -1595,8 +1595,12 @@ def _refresh_favourites(account_hash):
     return hydrated
 
 
-def discover_detail(rating_key):
-    """Open native details for one provider-only Discover item."""
+def discover_detail(rating_key, library_only=False):
+    """
+    Open native details for one provider-only Discover item.
+    library_only: replace the open details page, but only if the library has
+    the title by now
+    """
     rating_key = plex_discover.normalize_rating_key(rating_key)
     if rating_key is None:
         LOG.error("Cannot open Plex Discover details with an invalid rating key")
@@ -1637,6 +1641,8 @@ def discover_detail(rating_key):
         [metadata[0]], check_by_guid=True, match_external_ids=True
     )
     library_match = bool(library_apis)
+    if library_only and not library_match:
+        return False
     api = library_apis[0] if library_match else mass_api([metadata[0]])[0]
     widgets.PLEX_TYPE = api.plex_type
     widgets.SYNCHED = False
@@ -1669,6 +1675,8 @@ def discover_detail(rating_key):
         item["isFolder"] = False
         item["IsPlayable"] = "false"
     listitem = widgets.create_listitem(widgets.prepare_listitem(item), as_tuple=False)
+    if library_only:
+        xbmc.executebuiltin("Dialog.Close(movieinformation,true)", True)
     xbmcgui.Dialog().info(listitem)
     return True
 
