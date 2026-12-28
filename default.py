@@ -62,6 +62,19 @@ def _enqueue_watchlist_detail(command, request):
 
 
 def triage(mode, params, path, arguments, itemid):
+    if mode in ("watchlist_status_key", "watchlist_add_key", "watchlist_remove_key") and params.get("guid"):
+        from resources.lib import plex_discover
+
+        kind = "show" if params.get("plex_type") == "tvshow" else params.get("plex_type")
+        key = plex_discover._rating_key_from_guid(params["guid"], kind)
+        if not key:
+            return
+        if mode == "watchlist_status_key":
+            identity = _watchlist().DETAIL_IDENTITY
+            if utils.window(identity) != "guid." + params["guid"]:
+                return
+            utils.window(identity, value="plex." + key)
+        params["rating_key"] = key
     if path.startswith('plugin://plugin.video.plexkodiconnect/starlight/'):
         from resources.lib import starlight
 

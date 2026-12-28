@@ -25,6 +25,37 @@ class StarlightTests(unittest.TestCase):
         cls.provider = importlib.util.module_from_spec(SPEC)
         SPEC.loader.exec_module(cls.provider)
 
+    def test_focus_episode_uses_real_parent_and_person_keys(self):
+        key = "a" * 24
+        fields = self.provider.focus_fields({
+            "type": "episode", "ratingKey": "ep", "parentRatingKey": "season",
+            "grandparentRatingKey": "series", "parentIndex": 0, "index": 1,
+            "Director": [{"tag": "Director", "key": "/library/people/" + key}],
+            "Writer": [{"tag": "Author", "key": "/library/people/../bad"}],
+            "Rating": [{"image": "rottentomatoes://image.rating.ripe", "type": "critic", "value": 8.3}]})
+        self.assertEqual("ep", fields["Key"])
+        self.assertEqual("series", fields["ShowKey"])
+        self.assertEqual("season", fields["SeasonKey"])
+        self.assertEqual("0", fields["Monitor.Season"])
+        self.assertEqual(key, fields["Director.1.Key"])
+        self.assertFalse(fields.get("Writer.1.Key"))
+        self.assertEqual("83", fields["RottenTomatoes_Rating"])
+
+    def test_similar_uses_typed_guids_and_collection_uses_returned_key(self):
+        records = self.provider.similar_records({"Similar": [{"guid": "plex://movie/ab"},
+            {"guid": "plex://show/cd"}, {"guid": "plex://movie/../bad"}, {"tag": "No id"}]})
+        self.assertEqual(["ab", "cd"], [r["ratingKey"] for r in records])
+        record = {"type": "movie", "ratingKey": "ab", "Collection": [
+            {"key": "/library/collections/abc/children", "tag": "Films"}]}
+        self.assertEqual("abc", self.provider.focus_fields(record)["Set.Key"])
+
+    def test_reject_invalid_focus_or_listing_request(self):
+        for name, args in (("focus", {"slot": "other", "request": "abc"}),
+                           ("similar", {"rating_key": "../bad"}), ("calendar", {"day": "30"}),
+                           ("collection", {"rating_key": "a/b"})):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.provider.parse_route(self.provider.route(name), args)
+
     def test_route_parser_rejects_unsafe_or_unknown_routes(self):
         for path in ('/starlight/../person', '/starlight/%2e%2e/person', '/starlight/unknown', '/elsewhere/search'):
             with self.subTest(path=path), self.assertRaises(ValueError):

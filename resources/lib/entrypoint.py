@@ -8,6 +8,7 @@ e.g. plugin://... calls. Hence be careful to only rely on window variables.
 from logging import getLogger
 from hashlib import sha256
 import json
+import re
 import sys
 import copy
 import xml.etree.ElementTree as etree
@@ -106,6 +107,11 @@ def _review_rating_key(params):
     if key and not key.isdecimal():
         return key
     media_type = plex_discover.normalize_tmdb_type(params.get("plex_type"))
+    if params.get("guid") and media_type:
+        kind = "show" if media_type == "tv" else media_type
+        key = plex_discover._rating_key_from_guid(params["guid"], kind)
+        if key:
+            return key
     if params.get("dbid") and media_type:
         from .plex_db import PlexDB
 
@@ -670,6 +676,8 @@ def _set_provider_props(item, child, provider_state_is_current, listing=None):
         return None
     props = item.setdefault("extraproperties", {})
     props["ratingKey"] = rating_key
+    props["PlexKey"] = rating_key
+    props["PlexType"] = "tv" if child.get("type") == "show" else child.get("type", "")
     provider_hint = None
     if provider_state_is_current:
         provider_hint = watchlist_state.provider_state_hint(child.get("userState"))
@@ -1633,6 +1641,8 @@ def discover_detail(rating_key):
         return False
     props = item.setdefault("extraproperties", {})
     props["ratingKey"] = rating_key
+    props["PlexKey"] = rating_key
+    props["PlexType"] = "tv" if metadata[0].get("type") == "show" else metadata[0].get("type", "")
     provider_hint = None
     if discover_cache.source_is_current(url):
         provider_hint = watchlist_state.provider_state_hint(
@@ -1735,6 +1745,16 @@ def browse_plex(
         # E.g. when hitting the endpoint '/hubs/search'
         answ = etree.Element(xml.tag, attrib=xml.attrib)
         for hub in xml:
+            if key == "/hubs/search" and plex_type == v.PLEX_TYPE_SET:
+                if hub.get("type") == "collection":
+                    for entry in hub.findall("Directory"):
+                        path = entry.get("key", "")
+                        if re.fullmatch(r"/library/sections/[0-9]+/all\?collection=[0-9]+", path):
+                            entry.attrib.pop("type", None)
+                            entry.set("title", entry.get("tag", ""))
+                            entry.set("fastKey", path)
+                            answ.append(entry)
+                continue
             if not utils.cast(int, hub.get("size")):
                 # Empty category
                 continue
