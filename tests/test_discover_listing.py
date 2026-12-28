@@ -102,6 +102,7 @@ def load_entrypoint():
     variables = modules["resources.lib.variables"]
     variables.ADDON_ID = "plugin.video.plexkodiconnect"
     variables.CONTENT_TYPE_FILE = "files"
+    variables.PLEX_TYPE_SEASON = "season"
     variables.CONTENT_FROM_PLEX_TYPE = {"movie": "movies", "show": "tvshows"}
 
     cache = modules["resources.lib.discover_cache"]
@@ -673,6 +674,47 @@ class DiscoverListingTests(unittest.TestCase):
             entrypoint, _, _, _ = load_entrypoint()
             urls = self._search(entrypoint, [], query="alien", plex_type=plex_type)
             self.assertEqual(parse_qs(urlsplit(urls[0]).query)["searchTypes"], [expected])
+
+    def _children(self, xml, local=()):
+        entrypoint, _, _ = load_entrypoint()[:3]
+        sys.modules["resources.lib.variables"].CONTENT_FROM_PLEX_TYPE = {"season": "seasons", "episode": "episodes"}
+        entrypoint.mass_api = lambda metadata, check_by_guid=False, match_external_ids=False: (
+            list(local) if check_by_guid else [entrypoint.API(child) for child in metadata])
+        requested = []
+        entrypoint._provider_xmls = lambda url, *args, **kwargs: requested.append(url) or [xml]
+        listed = []
+        entrypoint._add_community_cards = lambda cards: listed.extend(cards)
+        entrypoint.widgets.generate_item = lambda api, account=None: {"file": "library" if api.xml.get("ratingKey") == "7" else "", "type": api.plex_type, "isFolder": False}
+        entrypoint.widgets.prefetch_kodi_details = lambda apis: None
+        entrypoint.widgets.prepare_listitem = lambda item, key=None: item
+        entrypoint.widgets.create_listitem = lambda item, **kwargs: item
+        return entrypoint, requested, listed
+
+    def test_show_children_are_season_folders_with_the_specials_last(self):
+        xml = ET.fromstring('<MediaContainer><Directory type="season" index="0" ratingKey="s0" guid="plex://season/s0"/>'
+                            '<Directory type="season" index="1" ratingKey="s1" guid="plex://season/s1"/></MediaContainer>')
+        entrypoint, requested, listed = self._children(xml)
+        entrypoint.discover_children("abc")
+        self.assertEqual(["https://metadata.provider.plex.tv/library/metadata/abc/children?includeGuids=1"], requested)
+        self.assertEqual(["s1", "s0"], [item["extraproperties"]["ratingKey"] for item in listed])
+        self.assertEqual(["discover_children"] * 2, [parse_qs(urlsplit(item["file"]).query)["mode"][0] for item in listed])
+        self.assertTrue(all(item["isFolder"] for item in listed))
+
+    def test_season_children_play_from_the_library_when_it_has_the_episode(self):
+        xml = ET.fromstring('<MediaContainer><Video type="episode" index="1" ratingKey="e1" guid="plex://episode/e1"/>'
+                            '<Video type="episode" index="2" ratingKey="e2" guid="plex://episode/e2"/></MediaContainer>')
+        owned = types.SimpleNamespace(xml=ET.fromstring('<Video type="episode" ratingKey="7" guid="plex://episode/e1"/>'), plex_type="episode")
+        entrypoint, _, listed = self._children(xml, [owned])
+        entrypoint.discover_children("s1")
+        self.assertEqual("library", listed[0]["file"])
+        self.assertIn("mode=discover_detail", listed[1]["file"])
+
+    def test_children_of_an_unsafe_key_are_rejected_without_a_request(self):
+        entrypoint, requested, _ = self._children(ET.fromstring("<MediaContainer/>"))
+        for key in ("../x", "a/b", None):
+            with self.assertRaises(entrypoint.ListingException):
+                entrypoint.discover_children(key)
+        self.assertEqual([], requested)
 
     def test_blank_search_is_an_empty_listing_without_a_request(self):
         entrypoint, directory_calls, _, _ = load_entrypoint()

@@ -10,6 +10,10 @@ METADATA_MATCH_URL = "https://metadata.provider.plex.tv/library/metadata/matches
 METADATA_ITEM_URL = (
     "https://metadata.provider.plex.tv/library/metadata/%s?includeGuids=1"
 )
+# Seasons of a show, or episodes of a season
+METADATA_CHILDREN_URL = (
+    "https://metadata.provider.plex.tv/library/metadata/%s/children?includeGuids=1"
+)
 # The one Watchlist URL: the listing, the service warm-up and the Discover
 # membership hints all download and cache the Watchlist under this key.
 # includeGuids adds the TMDb/IMDb/TVDB ids used to match the synced library

@@ -1351,6 +1351,32 @@ def discover_hub(hub_id):
     _add_discover_cards(metadata, url)
 
 
+def discover_children(rating_key):
+    """
+    Seasons of a Plex Discover show, or episodes of a season, also if the
+    library does not have them. An episode in the library plays from there.
+    """
+    rating_key = plex_discover.normalize_rating_key(rating_key)
+    if rating_key is None:
+        LOG.error("Cannot list a Plex Discover show with an invalid rating key")
+        raise ListingException
+    _wait_for_auth()
+    app.init(entrypoint=True)
+    url = plex_discover.METADATA_CHILDREN_URL % rating_key
+    metadata = [
+        child
+        for xml in _provider_xmls(url, (plex_discover.METADATA_PROVIDER_HOST,), "detail")
+        for child in xml
+        if child.get("type") in ("season", "episode")
+        and plex_discover.normalize_rating_key(child.get("ratingKey"))
+    ]
+    listing_timer.mark("fetch")
+    if metadata:
+        # Specials (season 0) come last
+        metadata.sort(key=lambda child: child.get("type") == "season" and child.get("index") == "0")
+        _add_discover_cards(metadata, url)
+
+
 def discover_search(query, plex_type=None):
     """
     Listing of the movies and shows Plex Discover finds for query, in the order
@@ -1475,6 +1501,13 @@ def _discover_cards(metadata, url, account_hash=None):
             )
             item["isFolder"] = False
             item["IsPlayable"] = "false"
+        if provider_api.plex_type == v.PLEX_TYPE_SEASON:
+            # Lists every episode, not only those in the library
+            item["file"] = utils.extend_url(
+                "plugin://%s/" % v.ADDON_ID,
+                {"mode": "discover_children", "rating_key": rating_key},
+            )
+            item["isFolder"] = True
         all_items.append(item)
     if favourite_keys is not None and not discover_cache.account_matches(account_hash):
         # The Plex account changed while the tiles were built

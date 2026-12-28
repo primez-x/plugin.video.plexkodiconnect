@@ -238,6 +238,8 @@ def triage(mode, params, path, arguments, itemid):
                 entrypoint.discover_search(
                     argv[2].partition("&text=")[2] or params.get("query"),
                     params.get("plex_type"))
+            elif mode == "discover_children":
+                entrypoint.discover_children(params.get("rating_key"))
             elif mode == "discover_reviews":
                 entrypoint.discover_reviews(params)
             elif mode == "discover_lists":
