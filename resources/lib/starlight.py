@@ -980,6 +980,7 @@ def _trailers(key, play=False, native=False):
     for url, extra in choices:
         card = xbmcgui.ListItem(extra.get('title', 'Trailer'), path=url, offscreen=True)
         card.getVideoInfoTag().setTitle(extra.get('title', 'Trailer'))
+        card.getVideoInfoTag().setPremiered(extra.get('originallyAvailableAt', ''))
         card.setArt(artwork(extra))
         card.setProperty('Starlight.Source', 'SmartTube' if url.startswith('plugin://plugin.video.smarttube/') else 'Plex')
         card.setProperty('IsPlayable', 'true')
