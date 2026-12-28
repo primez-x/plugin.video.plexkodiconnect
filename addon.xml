@@ -135,6 +135,7 @@
     <disclaimer lang="ko_KR">자신의 책임하에 사용</disclaimer>
     <news>v4.4.0
 - Give skins the details of the focused title from Plex, and lists of cast, crew, recommendations, collections, trailers and new episodes.
+- Let Plex Helper replace an open Plex Discover page by the library page when the title arrives.
 
 v4.3.1
 - List every episode of a long season of a Plex Discover show. Only the first 20 episodes were listed.
