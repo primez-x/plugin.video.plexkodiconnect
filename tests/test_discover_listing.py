@@ -112,6 +112,8 @@ def load_entrypoint():
     cache.read_xml = lambda *args, **kwargs: ("miss", None)
     cache.put_xml = lambda *args, **kwargs: True
     cache.enqueue_refresh = lambda *args, **kwargs: True
+    cache.read_json = lambda *args: None
+    cache.put_json = lambda *args: True
     cache.source_is_current = lambda *args, **kwargs: True
     cache.watchlist_hint = lambda rating_key, fallback=None, listing=None: fallback
     cache.listing_hints = lambda account_hash=None: types.SimpleNamespace(
@@ -678,6 +680,54 @@ class DiscoverListingTests(unittest.TestCase):
             self.assertEqual(self._search(entrypoint, [], query=query), [])
         self.assertEqual(directory_calls, [])
 
+    def test_search_repeats_from_the_cache_without_a_request(self):
+        entrypoint, directory_calls, _, _ = load_entrypoint()
+        store = {}
+        cache = entrypoint.discover_cache
+        cache.read_json = lambda url, kind: store.get((url, kind))
+        cache.put_json = lambda url, payload, kind, account: store.update({(url, kind): payload})
+        records = [{"type": "movie", "title": "Heat", "ratingKey": "abc123"}]
+
+        self.assertTrue(self._search(entrypoint, records, query="heat"))
+        self.assertEqual(self._search(entrypoint, records, query="heat"), [])
+
+        self.assertEqual([i["title"] for _, i, _ in directory_calls[1][1]], ["Heat"])
+
+    def test_search_asks_for_one_small_detail_batch(self):
+        entrypoint, _, _, _ = load_entrypoint()
+        records = [{"type": "movie", "title": "M%d" % i, "ratingKey": "k%d" % i} for i in range(20)]
+        urls = self._search(entrypoint, records, query="m")
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(parse_qs(urlsplit(urls[0]).query)["limit"], ["20"])
+        self.assertIn("Role", parse_qs(urlsplit(urls[1]).query)["excludeElements"][0])
+
+    def test_genre_page_lists_the_titles_of_its_first_hubs_once(self):
+        entrypoint, directory_calls, _, _ = load_entrypoint()
+        page = ET.fromstring(
+            '<MediaContainer title="Action">'
+            '<Hub key="/library/categories/action/trailers" type="clip" title="Trailers"/>'
+            '<Hub key="/library/categories/action/trending" type="mixed" title="Trending"/>'
+            '<Hub key="/library/categories/action/on-plex" hubIdentifier="on-plex" type="mixed" title="On Plex"/>'
+            '<Hub key="/library/categories/action/popular" type="mixed" title="Popular"/>'
+            '</MediaContainer>')
+        answers = {"action": page, "trending": provider_metadata("aaa"), "popular": provider_metadata("aaa")}
+        answers["popular"].append(provider_metadata("bbb")[0])
+        requested = []
+
+        def provider_xmls(url, *args, **kwargs):
+            requested.append(urlsplit(url).path.rsplit("/", 1)[1])
+            return [answers[requested[-1]]] if requested[-1] in answers else []
+
+        entrypoint._provider_xmls = provider_xmls
+        categories = []
+        entrypoint.xbmcplugin.setPluginCategory = lambda handle, name: categories.append(name)
+
+        entrypoint.discover_hub("/library/categories/action")
+
+        self.assertEqual(sorted(requested), ["action", "popular", "trending"])
+        self.assertEqual([i["extraproperties"]["ratingKey"] for _, i, _ in directory_calls[0][1]], ["aaa", "bbb"])
+        self.assertEqual(categories, ["Action"])
+
     def _browse(self, xml, hub_id):
         entrypoint, _, _, _ = load_entrypoint()
         urls, folders = [], []
@@ -700,17 +750,17 @@ class DiscoverListingTests(unittest.TestCase):
             "https://provider-static.plex.tv/action.png",
             "https://metadata-static.plex.tv/action.jpg")])
 
-    def test_category_lists_its_hubs_without_trailers_or_unsafe_keys(self):
+    def test_award_page_lists_its_hubs_without_trailers_or_unsafe_keys(self):
         urls, folders = self._browse(
             '<MediaContainer>'
-            '<Hub key="/library/categories/action/trending-trailers" title="Trailers" type="clip"/>'
-            '<Hub key="/library/categories/action/trending-action" title="Trending in Action" type="mixed"/>'
+            '<Hub key="/library/awards/bafta/award_trailers" title="Trailers" type="clip"/>'
+            '<Hub key="/library/awards/bafta/award_winners" title="Top Winners" type="mixed"/>'
             '<Hub key="/library/awards/bafta:2020s" title="BAFTA" type="directory"/>'
             '<Hub key="https://evil.example/x" title="Bad" type="mixed"/>'
             '<Hub key="/library/categories/../metadata/1" title="Bad" type="mixed"/>'
-            '</MediaContainer>', "/library/categories/action")
-        self.assertTrue(urls[0].startswith("https://discover.provider.plex.tv/library/categories/action?"))
-        self.assertEqual([folder[0] for folder in folders], ["Trending in Action", "BAFTA"])
+            '</MediaContainer>', "/library/awards/bafta")
+        self.assertTrue(urls[0].startswith("https://discover.provider.plex.tv/library/awards/bafta?"))
+        self.assertEqual([folder[0] for folder in folders], ["Top Winners", "BAFTA"])
 
     def test_unsafe_hub_path_is_rejected_without_a_request(self):
         entrypoint, _, _, _ = load_entrypoint()

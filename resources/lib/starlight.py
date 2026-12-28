@@ -164,12 +164,15 @@ def credits(container):
         -int(r.get('year') or 0), r.get('title', '').casefold(), r['ratingKey']))
 
 
-def hydrate(records):
-    """Fetch external identities in batches; Discover ignores includeGuids."""
+def hydrate(records, options=''):
+    """
+    Fetch external identities in batches; Discover ignores includeGuids.
+    options: more query parameters of the metadata request
+    """
     wanted = [r['ratingKey'] for r in records if r.get('type') in ('movie', 'show')
               and KEY.fullmatch(str(r.get('ratingKey', ''))) and not r.get('Guid')]
     urls = [METADATA + '/library/metadata/' + ','.join(wanted[start:start + HYDRATE_BATCH_SIZE])
-            + '?includeGuids=1&X-Plex-Container-Size=%s' % HYDRATE_BATCH_SIZE
+            + '?includeGuids=1&X-Plex-Container-Size=%s' % HYDRATE_BATCH_SIZE + options
             for start in range(0, len(wanted), HYDRATE_BATCH_SIZE)]
     if len(urls) > 1:
         with ThreadPoolExecutor(max_workers=HYDRATE_WORKERS) as executor:

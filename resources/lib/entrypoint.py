@@ -11,6 +11,7 @@ import json
 import sys
 import copy
 import xml.etree.ElementTree as etree
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
 
 import xbmc
@@ -40,6 +41,16 @@ WATCHLIST_PAGE_SIZE = 100
 WATCHLIST_URL = plex_discover.WATCHLIST_URL
 DISCOVER_REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 DISCOVER_DETAIL_TYPES = frozenset(("movie", "show"))
+# One metadata request, see starlight.HYDRATE_BATCH_SIZE
+DISCOVER_SEARCH_LIMIT = 20
+# Parts of the Plex metadata a search tile never shows, two thirds of the answer
+DISCOVER_SEARCH_OPTIONS = (
+    "&excludeElements=Role,Director,Writer,Producer,Media,Review,Related,"
+    "Extras,Similar,AwardNominee,MoodTag,CommonSenseMedia"
+)
+# Hubs of a genre, decade or year page that open as one list of titles
+DISCOVER_PAGE_HUBS = 4
+DISCOVER_PAGE_SKIPPED_HUBS = frozenset(("on-plex", "random", "coming-soon"))
 LIST_DETAIL_TYPES = DISCOVER_DETAIL_TYPES | {"season", "episode"}
 DISCOVER_HTTP_TIMEOUT = (3.0, 10.0)
 # browse_plex keys backing "latest/next" style widgets (On Deck, Recently
@@ -1290,16 +1301,31 @@ def discover_hub(hub_id):
     if not xmls:
         LOG.error("Could not download discover hub %s from plex.tv", hub_id)
         raise ListingException
+    xbmcplugin.setPluginCategory(int(sys.argv[1]), xmls[0].get("title") or "")
+    browse_hubs = [
+        child for xml in xmls for child in xml
+        if child.get("type") != "clip"
+        and plex_discover.BROWSE_PATH.fullmatch(child.get("key") or "")
+    ]
+    if not hub_id.startswith("/library/awards/"):
+        page_hubs = [
+            _discover_hub_url(child.get("key")) for child in browse_hubs
+            if child.tag == "Hub" and child.get("type") == "mixed"
+            and child.get("hubIdentifier") not in DISCOVER_PAGE_SKIPPED_HUBS
+        ][:DISCOVER_PAGE_HUBS]
+        if page_hubs:
+            browse_hubs = []
+            with ThreadPoolExecutor(max_workers=DISCOVER_PAGE_HUBS) as executor:
+                xmls = [xml for hub_xmls in executor.map(
+                    lambda hub_url: _provider_xmls(
+                        hub_url, (plex_discover.DISCOVER_PROVIDER_HOST,), "hub"),
+                    page_hubs) for xml in hub_xmls]
+            listing_timer.mark("hubs")
     # Filter out placeholder items (spacers)
     metadata = []
-    browse_hubs = []
     seen_rating_keys = set()
     for xml in xmls:
         for child in xml:
-            if (child.get("type") != "clip"
-                    and plex_discover.BROWSE_PATH.fullmatch(child.get("key") or "")):
-                browse_hubs.append(child)
-                continue
             rating_key = plex_discover.normalize_rating_key(child.get("ratingKey"))
             if child.get("type") not in DISCOVER_DETAIL_TYPES or rating_key is None:
                 continue
@@ -1345,11 +1371,17 @@ def discover_search(query, plex_type=None):
             "searchProviders": "discover",
             "searchTypes": {"movie": "movies", "show": "tv"}.get(plex_type, "movies,tv"),
             "includeMetadata": 1,
-            "limit": 30,
+            "limit": DISCOVER_SEARCH_LIMIT,
         }),
     )
-    titles, _ = starlight.search_records(starlight._fetch(url))
-    metadata = starlight.metadata(starlight.hydrate(titles))
+    account_hash = discover_cache.active_account_hash()
+    cached = discover_cache.read_json(url, "discover_search")
+    if cached is None:
+        titles, _ = starlight.search_records(starlight._fetch(url))
+        listing_timer.mark("search")
+        cached = {"Metadata": starlight.hydrate(titles, DISCOVER_SEARCH_OPTIONS)}
+        discover_cache.put_json(url, cached, "discover_search", account_hash)
+    metadata = starlight.metadata(cached["Metadata"])
     listing_timer.mark("fetch")
     if metadata:
         xbmcplugin.addSortMethod(int(sys.argv[1]), xbmcplugin.SORT_METHOD_UNSORTED)

@@ -233,7 +233,11 @@ def triage(mode, params, path, arguments, itemid):
             elif mode == "discover_hub":
                 entrypoint.discover_hub(params.get("hub_id"))
             elif mode == "discover_search":
-                entrypoint.discover_search(params.get("query"), params.get("plex_type"))
+                # "text" is the last parameter and holds the unencoded text of a
+                # search field: a skin cannot encode the text without a script
+                entrypoint.discover_search(
+                    argv[2].partition("&text=")[2] or params.get("query"),
+                    params.get("plex_type"))
             elif mode == "discover_reviews":
                 entrypoint.discover_reviews(params)
             elif mode == "discover_lists":

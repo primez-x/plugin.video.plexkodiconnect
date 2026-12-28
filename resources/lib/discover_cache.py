@@ -127,6 +127,8 @@ CACHE_POLICIES = {
 JSON_CACHE_SECONDS = {
     "starlight_hub": 2 * 60 * 60,
     "starlight_detail": 24 * 60 * 60,
+    # Titles of one search with their details
+    "discover_search": 10 * 60,
 }
 # Keeps JSON records apart from XML records of the same URL
 JSON_KEY_PREFIX = "json:"
