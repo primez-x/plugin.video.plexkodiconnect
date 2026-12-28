@@ -11,6 +11,7 @@ import json
 import sys
 import copy
 import xml.etree.ElementTree as etree
+from urllib.parse import urlencode
 
 import xbmc
 import xbmcgui
@@ -451,11 +452,17 @@ def _provider_xmls(url, allowed_redirect_hosts, cache_kind=None, item_key=None,
 
 
 def _discover_hub_url(hub_id):
+    """hub_id: slug of a Discover home hub or a plex_discover.BROWSE_PATH"""
+    if plex_discover.BROWSE_PATH.fullmatch(hub_id or ""):
+        path = hub_id
+    elif plex_discover.normalize_rating_key(hub_id):
+        path = "/hubs/sections/home/%s" % hub_id
+    else:
+        LOG.error("Invalid Plex Discover hub %s", hub_id)
+        raise ListingException
     # includeGuids adds each card's TMDb/IMDb/TVDB ids to match the library
-    return (
-        "https://discover.provider.plex.tv/hubs/sections/home/%s"
-        "?includeMetadata=1&includeGuids=1&limit=20" % hub_id
-    )
+    return "https://%s%s?includeMetadata=1&includeGuids=1&limit=20" % (
+        plex_discover.DISCOVER_PROVIDER_HOST, path)
 
 
 def _prefetch_discover_hubs(hub_ids):
@@ -521,16 +528,17 @@ def _wait_for_auth():
         utils.refresh_settings_batch()
 
 
-def directory_item(label, path, folder=True):
+def directory_item(label, path, folder=True, thumb=None, fanart=None):
     """
     Adds a xbmcplugin.addDirectoryItem() directory itemlistitem
     """
     listitem = ListItem(label, path=path)
+    fanart = fanart or "special://home/addons/plugin.video.plexkodiconnect/fanart.jpg"
     listitem.setArt(
         {
-            "landscape": "special://home/addons/plugin.video.plexkodiconnect/fanart.jpg",
-            "fanart": "special://home/addons/plugin.video.plexkodiconnect/fanart.jpg",
-            "thumb": "special://home/addons/plugin.video.plexkodiconnect/icon.png",
+            "landscape": fanart,
+            "fanart": fanart,
+            "thumb": thumb or "special://home/addons/plugin.video.plexkodiconnect/icon.png",
         }
     )
     xbmcplugin.addDirectoryItem(
@@ -1236,6 +1244,8 @@ def discover_hubs():
             # example, 'home.top_watchlisted') because the API expects the
             # bare slug.
             hub_slug = key.rsplit("/", 1)[-1]
+            if not plex_discover.normalize_rating_key(hub_slug):
+                continue
             prefetch_hub_ids.append(hub_slug)
             path = "plugin://%s/?mode=discover_hub&hub_id=%s" % (
                 v.ADDON_ID,
@@ -1282,9 +1292,14 @@ def discover_hub(hub_id):
         raise ListingException
     # Filter out placeholder items (spacers)
     metadata = []
+    browse_hubs = []
     seen_rating_keys = set()
     for xml in xmls:
         for child in xml:
+            if (child.get("type") != "clip"
+                    and plex_discover.BROWSE_PATH.fullmatch(child.get("key") or "")):
+                browse_hubs.append(child)
+                continue
             rating_key = plex_discover.normalize_rating_key(child.get("ratingKey"))
             if child.get("type") not in DISCOVER_DETAIL_TYPES or rating_key is None:
                 continue
@@ -1292,9 +1307,57 @@ def discover_hub(hub_id):
                 continue
             seen_rating_keys.add(rating_key)
             metadata.append(child)
+    if browse_hubs:
+        xbmcplugin.setContent(int(sys.argv[1]), v.CONTENT_TYPE_FILE)
+        for child in browse_hubs:
+            directory_item(
+                child.get("title"),
+                "plugin://%s/?%s" % (v.ADDON_ID, urlencode(
+                    {"mode": "discover_hub", "hub_id": child.get("key")})),
+                thumb=child.get("thumb"),
+                fanart=next((image.get("url") for image in child
+                             if image.get("type") == "background"), None),
+            )
+        return
     if not metadata:
         LOG.info("No items in discover hub %s", hub_id)
         return
+    _add_discover_cards(metadata, url)
+
+
+def discover_search(query, plex_type=None):
+    """
+    Listing of the movies and shows Plex Discover finds for query, in the order
+    of Plex. plex_type: "movie" or "show" to list only these
+    """
+    query = (query or "").strip()[:200]
+    if not query:
+        return
+    from . import starlight
+
+    _wait_for_auth()
+    app.init(entrypoint=True)
+    listing_timer.mark("init")
+    url = "https://%s/library/search?%s" % (
+        plex_discover.DISCOVER_PROVIDER_HOST,
+        urlencode({
+            "query": query,
+            "searchProviders": "discover",
+            "searchTypes": {"movie": "movies", "show": "tv"}.get(plex_type, "movies,tv"),
+            "includeMetadata": 1,
+            "limit": 30,
+        }),
+    )
+    titles, _ = starlight.search_records(starlight._fetch(url))
+    metadata = starlight.metadata(starlight.hydrate(titles))
+    listing_timer.mark("fetch")
+    if metadata:
+        xbmcplugin.addSortMethod(int(sys.argv[1]), xbmcplugin.SORT_METHOD_UNSORTED)
+        _add_discover_cards(metadata, url)
+
+
+def _add_discover_cards(metadata, url):
+    """Add the Plex Discover titles metadata to the listing"""
     content_type = v.CONTENT_FROM_PLEX_TYPE.get(API(metadata[0]).plex_type, v.CONTENT_TYPE_FILE)
     xbmcplugin.setContent(int(sys.argv[1]), content_type)
     cards = _discover_cards(metadata, url)

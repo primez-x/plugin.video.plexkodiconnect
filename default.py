@@ -232,6 +232,8 @@ def triage(mode, params, path, arguments, itemid):
                 entrypoint.discover_hubs()
             elif mode == "discover_hub":
                 entrypoint.discover_hub(params.get("hub_id"))
+            elif mode == "discover_search":
+                entrypoint.discover_search(params.get("query"), params.get("plex_type"))
             elif mode == "discover_reviews":
                 entrypoint.discover_reviews(params)
             elif mode == "discover_lists":

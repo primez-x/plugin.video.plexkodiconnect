@@ -1316,7 +1316,9 @@ def _valid_refresh_url(url, cache_kind):
     if cache_kind == "community_membership":
         return url == "https://community.plex.tv/api/favourites"
     if cache_kind == "hub":
-        return parsed.path.startswith("/hubs/sections/home/")
+        return parsed.path.startswith("/hubs/sections/home/") or bool(
+            plex_discover.BROWSE_PATH.fullmatch(parsed.path)
+        )
     if cache_kind == "watchlist":
         return url == WATCHLIST_URL
     if cache_kind == "detail":

@@ -721,6 +721,17 @@ class DiscoverCacheTests(unittest.TestCase):
             cache.time = lambda: 100.0 + cache.CACHE_POLICIES["watchlist"]["stale"] + 1
             self.assertEqual(cache.read_xml(url, "watchlist"), (cache.CACHE_MISS, None))
 
+    def test_browse_hubs_below_a_category_can_be_refreshed(self):
+        cache, _ = load_cache(self.enterContext(tempfile.TemporaryDirectory()))
+        host = "https://discover.provider.plex.tv"
+        for path, valid in (
+            ("/library/categories/action/trending-action", True),
+            ("/library/awards/bafta:2020s", True),
+            ("/library/metadata/abc", False),
+            ("/library/categories/../metadata/abc", False),
+        ):
+            self.assertEqual(cache._valid_refresh_url(host + path + "?limit=20", "hub"), valid, path)
+
     def test_watchlist_url_carries_provider_ids_and_is_the_one_refresh_url(self):
         with tempfile.TemporaryDirectory() as profile:
             cache, _ = load_cache(profile)

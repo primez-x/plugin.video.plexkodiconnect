@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """Kodi-independent validation for Plex Discover metadata identities."""
 
+import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 METADATA_MATCH_URL = "https://metadata.provider.plex.tv/library/metadata/matches"
@@ -18,6 +19,10 @@ WATCHLIST_URL = (
 )
 DISCOVER_PROVIDER_HOST = "discover.provider.plex.tv"
 METADATA_PROVIDER_HOST = "metadata.provider.plex.tv"
+# Plex Discover pages below a "Browse by ..." hub, e.g.
+# /library/categories/action/trending-action or /library/awards/bafta:2020s
+BROWSE_PATH = re.compile(
+    r"/library/(?:categories|decades|years|awards)(?:/[A-Za-z0-9][A-Za-z0-9:_-]*)+")
 DISCOVER_PREFERRED_SERVICES_KEY = "x-plex-preferred-services[]"
 DISCOVER_PREFERRED_SERVICES_BATCH_SIZE = 20
 

@@ -4,7 +4,8 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import urlencode
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -619,6 +620,104 @@ class DiscoverListingTests(unittest.TestCase):
         self.assertEqual(item["IsPlayable"], "false")
         self.assertEqual(item["extraproperties"]["ratingKey"], "abc123")
         self.assertEqual(item["extraproperties"]["PlexDiscoverDetail"], "true")
+
+    def _search(self, entrypoint, records, **kwargs):
+        """Run discover_search() on the Plex answer records; returns the requested URLs."""
+        starlight = importlib.import_module("resources.lib.starlight")
+        urls = []
+
+        def fetch(url, cache_kind=None):
+            urls.append(url)
+            if "/library/metadata/" in url:
+                return {"Metadata": []}
+            return {"SearchResults": [{"SearchResult": [{"Metadata": r} for r in records]}]}
+
+        with patch.object(starlight, "_fetch", fetch):
+            entrypoint.discover_search(**kwargs)
+        return urls
+
+    def test_search_lists_plex_titles_in_plex_order_with_detail_routes(self):
+        entrypoint, directory_calls, _, _ = load_entrypoint()
+        records = [
+            {"type": "movie", "title": "Fast & Loose", "ratingKey": "abc123"},
+            {"type": "person", "title": "Somebody", "ratingKey": "person1"},
+            {"type": "show", "title": "Fast Show", "ratingKey": "def456"},
+        ]
+
+        urls = self._search(entrypoint, records, query=" fast & loose ")
+
+        self.assertEqual(parse_qs(urlsplit(urls[0]).query)["query"], ["fast & loose"])
+        self.assertEqual(parse_qs(urlsplit(urls[0]).query)["searchTypes"], ["movies,tv"])
+        _, items, _ = directory_calls[0]
+        self.assertEqual([item["title"] for _, item, _ in items], ["Fast & Loose", "Fast Show"])
+        self.assertIn("mode=discover_detail", items[0][0])
+        self.assertIn("plex_type=show", items[1][0])
+
+    def test_search_keeps_a_title_that_is_in_the_library(self):
+        entrypoint, directory_calls, _, _ = load_entrypoint()
+        local = entrypoint.API(ET.Element(
+            "Video", type="movie", title="Mine", ratingKey="42", guid="plex://movie/abc123"))
+        entrypoint.mass_api = lambda metadata, check_by_guid=False, match_external_ids=False: (
+            [local] if check_by_guid else [entrypoint.API(child) for child in metadata])
+
+        self._search(entrypoint, [{"type": "movie", "title": "Mine", "ratingKey": "abc123"}], query="mine")
+
+        _, items, _ = directory_calls[0]
+        self.assertEqual(items[0][0], "plugin://plugin.video.plexkodiconnect?mode=play")
+        self.assertNotIn("IsPlayable", items[0][1])
+
+    def test_search_limits_plex_to_the_requested_type(self):
+        for plex_type, expected in (("movie", "movies"), ("show", "tv")):
+            entrypoint, _, _, _ = load_entrypoint()
+            urls = self._search(entrypoint, [], query="alien", plex_type=plex_type)
+            self.assertEqual(parse_qs(urlsplit(urls[0]).query)["searchTypes"], [expected])
+
+    def test_blank_search_is_an_empty_listing_without_a_request(self):
+        entrypoint, directory_calls, _, _ = load_entrypoint()
+        for query in (None, "", "  "):
+            self.assertEqual(self._search(entrypoint, [], query=query), [])
+        self.assertEqual(directory_calls, [])
+
+    def _browse(self, xml, hub_id):
+        entrypoint, _, _, _ = load_entrypoint()
+        urls, folders = [], []
+        entrypoint._provider_xmls = lambda url, *args, **kwargs: urls.append(url) or [ET.fromstring(xml)]
+        entrypoint.directory_item = lambda label, path, folder=True, thumb=None, fanart=None: folders.append(
+            (label, path, thumb, fanart))
+        entrypoint.discover_hub(hub_id)
+        return urls, folders
+
+    def test_genre_hub_lists_its_categories_as_folders(self):
+        _, folders = self._browse(
+            '<MediaContainer><Directory key="/library/categories/action" title="Action" type="hub"'
+            ' thumb="https://provider-static.plex.tv/action.png">'
+            '<Image type="clearLogo" url="https://provider-static.plex.tv/logo.svg"/>'
+            '<Image type="background" url="https://metadata-static.plex.tv/action.jpg"/>'
+            '</Directory></MediaContainer>', "genres")
+        self.assertEqual(folders, [(
+            "Action",
+            "plugin://plugin.video.plexkodiconnect/?mode=discover_hub&hub_id=%2Flibrary%2Fcategories%2Faction",
+            "https://provider-static.plex.tv/action.png",
+            "https://metadata-static.plex.tv/action.jpg")])
+
+    def test_category_lists_its_hubs_without_trailers_or_unsafe_keys(self):
+        urls, folders = self._browse(
+            '<MediaContainer>'
+            '<Hub key="/library/categories/action/trending-trailers" title="Trailers" type="clip"/>'
+            '<Hub key="/library/categories/action/trending-action" title="Trending in Action" type="mixed"/>'
+            '<Hub key="/library/awards/bafta:2020s" title="BAFTA" type="directory"/>'
+            '<Hub key="https://evil.example/x" title="Bad" type="mixed"/>'
+            '<Hub key="/library/categories/../metadata/1" title="Bad" type="mixed"/>'
+            '</MediaContainer>', "/library/categories/action")
+        self.assertTrue(urls[0].startswith("https://discover.provider.plex.tv/library/categories/action?"))
+        self.assertEqual([folder[0] for folder in folders], ["Trending in Action", "BAFTA"])
+
+    def test_unsafe_hub_path_is_rejected_without_a_request(self):
+        entrypoint, _, _, _ = load_entrypoint()
+        entrypoint._provider_xmls = lambda *args, **kwargs: self.fail("requested")
+        for hub_id in ("/library/metadata/1", "/library/categories/../x", "/library/categories/a?b=c", None):
+            with self.assertRaises(entrypoint.ListingException):
+                entrypoint.discover_hub(hub_id)
 
     def test_hub_and_detail_publish_the_provider_watchlist_hint(self):
         entrypoint, directory_calls, dialog_calls, _ = load_entrypoint()
