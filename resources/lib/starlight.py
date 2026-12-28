@@ -723,7 +723,9 @@ def _related(name, params, account):
         records = similar_records(record)
         if params.get('first') == '1':
             records = records[:1]
-    _emit(build_cards(hydrate(records), url, account_hash=account, native=True))
+    # Plex recommends some titles without having their details
+    records = [record for record in hydrate(records) if record.get('title')]
+    _emit(build_cards(records, url, account_hash=account, native=True))
 
 
 def _calendar_schedule(shows, offset, account):
