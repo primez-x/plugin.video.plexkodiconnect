@@ -10,9 +10,12 @@ METADATA_MATCH_URL = "https://metadata.provider.plex.tv/library/metadata/matches
 METADATA_ITEM_URL = (
     "https://metadata.provider.plex.tv/library/metadata/%s?includeGuids=1"
 )
-# Seasons of a show, or episodes of a season
+# Seasons of a show, or episodes of a season, by rating key and first row. Plex
+# sends 20 rows without a size and rejects a size above 100
+METADATA_CHILDREN_SIZE = 100
 METADATA_CHILDREN_URL = (
     "https://metadata.provider.plex.tv/library/metadata/%s/children?includeGuids=1"
+    "&X-Plex-Container-Start=%d&X-Plex-Container-Size=" + str(METADATA_CHILDREN_SIZE)
 )
 # The one Watchlist URL: the listing, the service warm-up and the Discover
 # membership hints all download and cache the Watchlist under this key.

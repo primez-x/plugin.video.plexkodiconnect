@@ -695,10 +695,22 @@ class DiscoverListingTests(unittest.TestCase):
                             '<Directory type="season" index="1" ratingKey="s1" guid="plex://season/s1"/></MediaContainer>')
         entrypoint, requested, listed = self._children(xml)
         entrypoint.discover_children("abc")
-        self.assertEqual(["https://metadata.provider.plex.tv/library/metadata/abc/children?includeGuids=1"], requested)
+        self.assertEqual(["https://metadata.provider.plex.tv/library/metadata/abc/children?includeGuids=1&X-Plex-Container-Start=0&X-Plex-Container-Size=100"], requested)
         self.assertEqual(["s1", "s0"], [item["extraproperties"]["ratingKey"] for item in listed])
         self.assertEqual(["discover_children"] * 2, [parse_qs(urlsplit(item["file"]).query)["mode"][0] for item in listed])
         self.assertTrue(all(item["isFolder"] for item in listed))
+
+    def test_season_children_list_every_page(self):
+        def page(start, stop):
+            xml = ET.Element("MediaContainer", totalSize="170")
+            for index in range(start, stop):
+                ET.SubElement(xml, "Video", type="episode", index=str(index), ratingKey="e%d" % index, guid="plex://episode/e%d" % index)
+            return xml
+        entrypoint, _, listed = self._children(None)
+        pages = {"0": page(0, 100), "100": page(100, 170)}
+        entrypoint._provider_xmls = lambda url, *args, **kwargs: [pages[parse_qs(urlsplit(url).query)["X-Plex-Container-Start"][0]]]
+        entrypoint.discover_children("s1")
+        self.assertEqual(["e%d" % index for index in range(170)], [item["extraproperties"]["ratingKey"] for item in listed])
 
     def test_season_children_play_from_the_library_when_it_has_the_episode(self):
         xml = ET.fromstring('<MediaContainer><Video type="episode" index="1" ratingKey="e1" guid="plex://episode/e1"/>'

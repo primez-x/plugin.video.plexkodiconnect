@@ -1370,11 +1370,18 @@ def discover_children(rating_key):
         raise ListingException
     _wait_for_auth()
     app.init(entrypoint=True)
-    url = plex_discover.METADATA_CHILDREN_URL % rating_key
+    rows, start, total = [], 0, 1
+    while start < total:
+        url = plex_discover.METADATA_CHILDREN_URL % (rating_key, start)
+        xmls = _provider_xmls(url, (plex_discover.METADATA_PROVIDER_HOST,), "detail")
+        if not xmls:
+            break
+        rows.extend(xmls[0])
+        total = int(xmls[0].get("totalSize") or 0)
+        start += plex_discover.METADATA_CHILDREN_SIZE
     metadata = [
         child
-        for xml in _provider_xmls(url, (plex_discover.METADATA_PROVIDER_HOST,), "detail")
-        for child in xml
+        for child in rows
         if child.get("type") in ("season", "episode")
         and plex_discover.normalize_rating_key(child.get("ratingKey"))
     ]
