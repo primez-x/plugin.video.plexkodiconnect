@@ -254,6 +254,8 @@ def triage(mode, params, path, arguments, itemid):
                     params.get("plex_type"))
             elif mode == "discover_children":
                 entrypoint.discover_children(params.get("rating_key"))
+            elif mode == "downloads":
+                entrypoint.downloads(params.get("keys"))
             elif mode == "discover_reviews":
                 entrypoint.discover_reviews(params)
             elif mode == "discover_lists":

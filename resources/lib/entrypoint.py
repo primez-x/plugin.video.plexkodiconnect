@@ -1392,6 +1392,35 @@ def discover_children(rating_key):
         _add_discover_cards(metadata, url)
 
 
+def downloads(keys):
+    """
+    The movies and shows that Radarr and Sonarr search or download, in the
+    order of keys: Plex rating keys with a dot between them. A title in the
+    library opens from there.
+    """
+    keys = [key for key in map(plex_discover.normalize_rating_key, (keys or "").split(".")) if key]
+    if not keys:
+        return
+    _wait_for_auth()
+    app.init(entrypoint=True)
+    url = plex_discover.METADATA_ITEM_URL % ",".join(keys)
+    xmls = _provider_xmls(url, (plex_discover.METADATA_PROVIDER_HOST,), "detail")
+    metadata = [child for xml in xmls for child in xml if child.get("ratingKey") in keys]
+    if not metadata:
+        return
+    metadata.sort(key=lambda child: keys.index(child.get("ratingKey")))
+    xbmcplugin.setContent(int(sys.argv[1]), v.CONTENT_TYPE_FILE)
+    cards = []
+    for _, item, _ in _discover_cards(metadata, url):
+        # The skin shows the progress on the items with this mark
+        item["extraproperties"]["PlexDownload"] = "true"
+        item = widgets.prepare_listitem(item)
+        card = widgets.create_listitem(item) if item is not None else None
+        if card is not None:
+            cards.append(card)
+    _add_community_cards(cards)
+
+
 def discover_search(query, plex_type=None):
     """
     Listing of the movies and shows Plex Discover finds for query, in the order

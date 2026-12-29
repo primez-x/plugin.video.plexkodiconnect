@@ -721,6 +721,23 @@ class DiscoverListingTests(unittest.TestCase):
         self.assertEqual("library", listed[0]["file"])
         self.assertIn("mode=discover_detail", listed[1]["file"])
 
+    def test_downloads_keep_the_order_and_open_library_titles_from_the_library(self):
+        xml = ET.fromstring('<MediaContainer><Video type="movie" ratingKey="m1" guid="plex://movie/m1"/>'
+                            '<Directory type="show" ratingKey="s1" guid="plex://show/s1"/></MediaContainer>')
+        owned = types.SimpleNamespace(xml=ET.fromstring('<Directory type="show" ratingKey="7" guid="plex://show/s1"/>'), plex_type="show")
+        entrypoint, requested, listed = self._children(xml, [owned])
+        entrypoint.downloads("s1.gone.m1")
+        self.assertIn("/s1,gone,m1?", requested[0])
+        self.assertEqual("library", listed[0]["file"])
+        self.assertIn("mode=discover_detail", listed[1]["file"])
+        self.assertEqual({"true"}, {item["extraproperties"]["PlexDownload"] for item in listed})
+
+    def test_downloads_without_or_with_unsafe_keys_make_no_request(self):
+        entrypoint, requested, listed = self._children(ET.fromstring("<MediaContainer/>"))
+        for keys in (None, "", "../x", "a/b.."):
+            entrypoint.downloads(keys)
+        self.assertEqual(([], []), (requested, listed))
+
     def test_children_of_an_unsafe_key_are_rejected_without_a_request(self):
         entrypoint, requested, _ = self._children(ET.fromstring("<MediaContainer/>"))
         for key in ("../x", "a/b", None):
